@@ -155,7 +155,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.task_input.read(cx).is_dictating() {
             return;
         }
         let result = match (&self.parent.status, &self.parent.view) {
@@ -199,6 +199,7 @@ impl Workspace {
             (window.viewport_size().height * 0.12).max(px(24.0))
         };
         let can_submit = !self.task_input.read(cx).value().trim().is_empty()
+            && !self.task_input.read(cx).is_dictating()
             && matches!(self.parent.status, AgentStatus::Running);
         let left_readout = match self.spaces.len() {
             0 => String::new(),
@@ -258,6 +259,7 @@ impl Workspace {
                     .contains_focused(window, cx),
             )
             .can_submit(can_submit)
+            .accessory(xctx_ui::Dictation::control(&self.task_input, cx))
             .left_readout(left_readout)
             .right_readout(right_readout)
             .chip(agent_chip)

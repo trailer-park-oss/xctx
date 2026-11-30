@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+futures = "0.3"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "runtime_shaders"] }
 gpui-component = { version = "0.11.0", features = ["syntect"] }
@@ -14,6 +15,7 @@ xctx-channel = { path = "../xctx-channel" }
 xctx-graph = { path = "../xctx-graph" }
 xctx-layout = { path = "../xctx-layout" }
 xctx-nav = { path = "../xctx-nav" }
+xctx-speech = { path = "../xctx-speech" }
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }

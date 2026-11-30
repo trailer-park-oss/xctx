@@ -533,6 +533,24 @@ impl Workspace {
                 &["repos", "index"],
             ),
         ];
+        if let Some((title, remove)) = xctx_ui::Dictation::management_action(cx) {
+            items.push(action(
+                if remove {
+                    "dictation-remove"
+                } else {
+                    "dictation-install"
+                },
+                &title,
+                None,
+                &[
+                    "voice",
+                    "microphone",
+                    "speech to text",
+                    "dictation",
+                    "offline",
+                ],
+            ));
+        }
         if let Some(tab) = self.active_tab() {
             let can_fork = self.strip_can_fork(tab);
             let current = layout_shape(tab.space.shape);
@@ -706,6 +724,33 @@ impl Workspace {
             "files" => self.toggle_files_sidebar(cx),
             "toggle-translucency" => self.toggle_translucency(window, cx),
             "rescan" => self.rescan(cx),
+            "dictation-install" | "dictation-remove" => {
+                let remove = name == "dictation-remove";
+                let Some(job) = xctx_ui::Dictation::change(remove, cx) else {
+                    self.error("Stop or cancel voice input first", cx);
+                    return;
+                };
+                let (progress, completed) = if remove {
+                    ("Removing voice input…", "Voice input removed")
+                } else {
+                    (
+                        "Setting up voice input…",
+                        "Voice input is ready — click the mic to speak",
+                    )
+                };
+                self.info(progress, cx);
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |this, cx| {
+                        xctx_ui::Dictation::complete_change(remove, result.is_ok(), cx);
+                        match result {
+                            Ok(()) => this.info(completed, cx),
+                            Err(error) => this.error(error, cx),
+                        }
+                    });
+                })
+                .detach();
+            }
             "split-right" => self.split(SplitAxis::Horizontal, window, cx),
             "split-down" => self.split(SplitAxis::Vertical, window, cx),
             "split-agent" => {

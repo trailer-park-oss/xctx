@@ -107,6 +107,8 @@ pub enum IconName {
     FileText,
     /// Sending a request: the API client tool.
     Send,
+    /// Record a draft with offline dictation.
+    Microphone,
     /// A ticket: an issue tracker connector.
     Ticket,
     /// A pen tool: a design connector.
@@ -165,6 +167,7 @@ impl IconName {
         Self::Folder,
         Self::FileText,
         Self::Send,
+        Self::Microphone,
         Self::Ticket,
         Self::PenTool,
         Self::Grip,
@@ -216,6 +219,7 @@ impl IconName {
             Self::Folder => "icons/folder.svg",
             Self::FileText => "icons/file-text.svg",
             Self::Send => "icons/send.svg",
+            Self::Microphone => "icons/microphone.svg",
             Self::Ticket => "icons/ticket.svg",
             Self::PenTool => "icons/pen-tool.svg",
             Self::Grip => "icons/grip.svg",
@@ -268,6 +272,7 @@ impl IconName {
             Self::Folder => "folder",
             Self::FileText => "file-text",
             Self::Send => "send",
+            Self::Microphone => "microphone",
             Self::Ticket => "ticket",
             Self::PenTool => "pen-tool",
             Self::Grip => "grip",
@@ -320,6 +325,7 @@ impl IconName {
             Self::Folder => include_bytes!("../assets/icons/folder.svg"),
             Self::FileText => include_bytes!("../assets/icons/file-text.svg"),
             Self::Send => include_bytes!("../assets/icons/send.svg"),
+            Self::Microphone => include_bytes!("../assets/icons/microphone.svg"),
             Self::Ticket => include_bytes!("../assets/icons/ticket.svg"),
             Self::PenTool => include_bytes!("../assets/icons/pen-tool.svg"),
             Self::Grip => include_bytes!("../assets/icons/grip.svg"),

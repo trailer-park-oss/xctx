@@ -24,6 +24,16 @@
 pushed (`git tag v0.1.0 && git push origin v0.1.0`) and attaches it to a GitHub release. A manual run
 (`gh workflow run release.yml`) with no `tag` input builds the dmg and keeps it as a workflow artifact only.
 
+Published releases also attach a signed, notarized `xctx-speech-worker-macos-arm64` asset. The DMG contains
+neither that worker nor its model. The app pins the matching worker's URL and SHA-256 at build time;
+**Set up voice input** in `⌘K` fetches it and the verified model. Artifact-only runs, nightly,
+and plain `mise run dev` do not offer installation.
+
+To try dictation locally on macOS, run `mise run dev-dictation`, then select **Set up voice input**
+in `⌘K`. This builds the worker, uses it as the verified local source, and launches a separate debug app
+bundle so macOS can grant microphone access. The installer still downloads the model. This task defaults to
+`target/dictation-dev-data` instead of the normal app data directory.
+
 It reads five repository secrets:
 
 | Secret | Contents |

@@ -220,6 +220,7 @@ pub struct ComposerCard {
     right_readout: Option<SharedString>,
     chips: Vec<ComposerChip>,
     expanded: Option<AnyElement>,
+    accessory: Option<AnyElement>,
     on_submit: Option<ClickHandler>,
 }
 
@@ -234,6 +235,7 @@ impl ComposerCard {
             right_readout: None,
             chips: Vec::new(),
             expanded: None,
+            accessory: None,
             on_submit: None,
         }
     }
@@ -271,6 +273,12 @@ impl ComposerCard {
     /// Put expanded content below the composer footer, inside the same outline.
     pub fn expanded(mut self, content: impl IntoElement) -> Self {
         self.expanded = Some(content.into_any_element());
+        self
+    }
+
+    /// Add an optional control before the submit button.
+    pub fn accessory(mut self, accessory: Option<AnyElement>) -> Self {
+        self.accessory = accessory;
         self
     }
 
@@ -400,6 +408,7 @@ impl RenderOnce for ComposerCard {
                     .children(self.chips),
             )
             .child(div().flex_1())
+            .children(self.accessory)
             .child(submit);
 
         let content = div()
