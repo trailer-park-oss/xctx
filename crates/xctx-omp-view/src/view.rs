@@ -1493,6 +1493,10 @@ impl OmpView {
                         readout("omp-hud-rate", rate_label(rate), theme.meta).font_family("Menlo"),
                     )
             }))
+            .children(xctx_ui::Dictation::control(
+                self.composer.read(cx).input(),
+                cx,
+            ))
             .child(div().pl(px(4.0)).child(self.render_send(cx)))
     }
 

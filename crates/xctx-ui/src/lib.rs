@@ -13,6 +13,7 @@ pub mod agents;
 pub mod attempt_strip;
 pub mod command_palette;
 pub mod components;
+mod dictation;
 pub mod drag;
 pub mod flow_timeline;
 pub mod flow_view;
@@ -51,6 +52,7 @@ pub use attempt_strip::{
 };
 pub use command_palette::{CommandPalette, PALETTE_CONTEXT, PaletteEvent, bind_palette_keys};
 pub use components::{Badge, Button, ButtonColors, ButtonSize, ButtonVariant, Pill, Tooltip};
+pub use dictation::Dictation;
 pub use drag::{DragPreview, DraggedPane, DraggedTool, DropEdge};
 pub use flow_timeline::{
     FlowTimeline, TIMELINE_EMPTY, TIMELINE_LIMIT, message_kind_label, message_kind_tone,

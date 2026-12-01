@@ -135,6 +135,7 @@ impl Composer {
                 .multiline(true)
                 .borderless(true)
                 .compact(true)
+                .dictation(|text| DraftMode::of(text) == DraftMode::Prompt)
         });
         let events = cx.subscribe(
             &input,
@@ -390,6 +391,9 @@ impl Composer {
 
     /// Whether Send would send the draft: it is not blank (text or images), and omp takes its mode here.
     pub(crate) fn can_send(&self, cx: &App) -> bool {
+        if self.input.read(cx).is_dictating() {
+            return false;
+        }
         let text = self.text(cx);
         let blank = text.trim().is_empty() && self.images.is_empty();
         let python = matches!(DraftMode::of(text), DraftMode::Python { .. });
@@ -398,6 +402,9 @@ impl Composer {
 
     /// Send the draft as `queue` says while the agent runs (Steer or Follow up), or as a new prompt when idle.
     pub(crate) fn submit(&mut self, queue: WhileRunning, cx: &mut Context<Self>) {
+        if self.input.read(cx).is_dictating() {
+            return;
+        }
         if self.current_menu(cx).is_some() {
             self.accept(self.menu_index, cx);
             return;

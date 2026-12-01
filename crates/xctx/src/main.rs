@@ -98,7 +98,11 @@ fn main() {
             })
             .detach();
 
-            let prefs = ui_prefs::UiPrefs::load(xctx_core::store::data_dir().ok().as_deref());
+            let data_dir = xctx_core::store::data_dir().ok();
+            let prefs = ui_prefs::UiPrefs::load(data_dir.as_deref());
+            if let Some(dir) = data_dir {
+                xctx_ui::Dictation::init(dir, cx);
+            }
             let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
             let (light_x, light_y) = Theme::TRAFFIC_LIGHT_POSITION;
             let opened = cx.open_window(

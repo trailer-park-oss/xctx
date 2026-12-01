@@ -12,6 +12,7 @@ use gpui::{
     px, size,
 };
 
+use crate::dictation::Session;
 use crate::theme::Theme;
 
 /// The text of a prompt with its caret and selection. Offsets are byte offsets into the text and always sit
@@ -116,10 +117,37 @@ impl PromptBuffer {
     /// are dropped; in single-line mode line breaks become spaces.
     pub fn insert(&mut self, text: &str) {
         let text = self.normalize(text);
+        self.replace_selection(&text);
+    }
+
+    fn replace_selection(&mut self, text: &str) {
         let range = self.selection().unwrap_or(self.cursor..self.cursor);
-        self.text.replace_range(range.clone(), &text);
+        self.text.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = None;
+    }
+
+    fn dictation_text(&self, text: &str, range: &Range<usize>) -> String {
+        let mut text = self.normalize(text.trim());
+        if text.is_empty() {
+            return text;
+        }
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if self.text[..range.start].ends_with(word) && text.starts_with(word) {
+            text.insert(0, ' ');
+        }
+        if text.ends_with(word) && self.text[range.end..].starts_with(word) {
+            text.push(' ');
+        }
+        text
+    }
+
+    fn insert_dictation(&mut self, text: &str) {
+        let range = self.selection().unwrap_or(self.cursor..self.cursor);
+        let text = self.dictation_text(text, &range);
+        if !text.is_empty() {
+            self.replace_selection(&text);
+        }
     }
 
     /// Delete the selection, or the character before the caret.
@@ -398,6 +426,9 @@ pub struct PromptInput {
     borderless: bool,
     /// Whether the input uses body-sized text and compact vertical padding.
     compact: bool,
+    dictation_allowed: Option<fn(&str) -> bool>,
+    pub(crate) dictation: Option<Session>,
+    pub(crate) dictation_error: Option<SharedString>,
 }
 
 impl EventEmitter<PromptEvent> for PromptInput {}
@@ -419,6 +450,9 @@ impl PromptInput {
             submit_blank: false,
             borderless: false,
             compact: false,
+            dictation_allowed: None,
+            dictation: None,
+            dictation_error: None,
         }
     }
 
@@ -454,6 +488,17 @@ impl PromptInput {
         self
     }
 
+    /// Enable dictation for this composer when its current draft matches `allowed`.
+    pub fn dictation(mut self, allowed: fn(&str) -> bool) -> Self {
+        self.dictation_allowed = Some(allowed);
+        self
+    }
+
+    pub(crate) fn allows_dictation(&self) -> bool {
+        self.dictation_allowed
+            .is_some_and(|allowed| allowed(self.value()))
+    }
+
     /// Change the placeholder.
     pub fn set_placeholder(
         &mut self,
@@ -476,22 +521,56 @@ impl PromptInput {
 
     /// Replace the text, with the caret at its end.
     pub fn set_value(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
+        self.dictation_error = None;
         self.buffer.set_text(value);
         cx.notify();
     }
 
     /// Remove all text.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
+        self.dictation_error = None;
         self.buffer.clear();
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn commit_dictation(&mut self, text: &str) {
+        self.buffer.insert_dictation(text);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        if key.key == "m"
+            && modifiers.platform
+            && modifiers.shift
+            && !modifiers.alt
+            && !modifiers.control
+            && !event.is_held
+            && self.toggle_dictation(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let Some(command) = command_for(&event.keystroke, self.buffer.is_multiline()) else {
             return;
         };
         if !matches!(command, PromptCommand::Copy) {
             cx.stop_propagation();
+        }
+        if self.is_dictating() {
+            match command {
+                PromptCommand::Submit => return,
+                PromptCommand::Cancel => {
+                    self.cancel_dictation(cx);
+                    return;
+                }
+                PromptCommand::Copy => {}
+                _ => {
+                    self.cancel_dictation(cx);
+                }
+            }
         }
         match command {
             PromptCommand::Submit => {
@@ -536,6 +615,7 @@ impl PromptInput {
             PromptCommand::LineEnd { extend } => self.buffer.move_line_end(extend),
             PromptCommand::SelectAll => self.buffer.select_all(),
         }
+        self.dictation_error = None;
         cx.notify();
     }
 }
@@ -547,7 +627,36 @@ impl Render for PromptInput {
         let caret_color = theme.accent;
         let line_height = window.line_height();
 
-        let body = if self.buffer.is_empty() {
+        let mut draft = self.buffer.text.clone();
+        let mut cursor = self.buffer.cursor();
+        let mut highlight = self.buffer.selection().map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    background_color: Some(theme.selection),
+                    ..HighlightStyle::default()
+                },
+            )
+        });
+        let mut map_offset = None;
+        if let Some(session) = &self.dictation {
+            let range = self.buffer.selection().unwrap_or(cursor..cursor);
+            let text = self.buffer.dictation_text(&session.preview, &range);
+            if !text.is_empty() {
+                let end = range.start + text.len();
+                draft.replace_range(range.clone(), &text);
+                cursor = range.start;
+                map_offset = Some((range.start, range.end, end));
+                highlight = Some((
+                    range.start..end,
+                    HighlightStyle {
+                        color: Some(theme.text_muted),
+                        ..HighlightStyle::default()
+                    },
+                ));
+            }
+        }
+        let body = if draft.is_empty() {
             div()
                 .relative()
                 .w_full()
@@ -565,18 +674,13 @@ impl Render for PromptInput {
                     )
                 })
         } else {
-            let selection = self.buffer.selection().map(|range| {
-                (
-                    range,
-                    HighlightStyle {
-                        background_color: Some(theme.selection),
-                        ..HighlightStyle::default()
-                    },
-                )
-            });
-            let text = StyledText::new(self.buffer.text().to_owned()).with_highlights(selection);
+            let text = StyledText::new(draft).with_highlights(highlight);
             let layout = text.layout().clone();
-            let cursor = self.buffer.cursor();
+            let original_offset = move |index| match map_offset {
+                Some((start, _, end)) if (start..end).contains(&index) => start,
+                Some((_, original_end, end)) if index >= end => original_end + (index - end),
+                _ => index,
+            };
             let view = cx.entity().downgrade();
             let overlay = canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -601,7 +705,8 @@ impl Render for PromptInput {
                         let extend = event.modifiers.shift;
                         down_view
                             .update(cx, |this, cx| {
-                                this.buffer.set_cursor(index, extend);
+                                this.cancel_dictation(cx);
+                                this.buffer.set_cursor(original_offset(index), extend);
                                 this.selecting = true;
                                 cx.notify();
                             })
@@ -618,7 +723,8 @@ impl Render for PromptInput {
                         move_view
                             .update(cx, |this, cx| {
                                 if this.selecting {
-                                    this.buffer.set_cursor(index, true);
+                                    this.cancel_dictation(cx);
+                                    this.buffer.set_cursor(original_offset(index), true);
                                     cx.notify();
                                 }
                             })
@@ -655,6 +761,7 @@ impl Render for PromptInput {
                 }),
             )
             .flex()
+            .flex_col()
             .items_start()
             .w_full()
             .min_h(if self.compact { px(30.0) } else { px(40.0) })
@@ -678,6 +785,12 @@ impl Render for PromptInput {
             })
             .cursor_text()
             .child(body)
+            .children(self.dictation_error.clone().map(|error| {
+                div()
+                    .text_size(Theme::TEXT_XS)
+                    .text_color(theme.danger)
+                    .child(error)
+            }))
     }
 }
 
@@ -701,6 +814,20 @@ mod tests {
         b.select_all();
         b.insert("hi");
         assert_eq!((b.text(), b.cursor(), b.selection()), ("hi", 2, None));
+    }
+
+    #[test]
+    fn dictation_preserves_the_draft_around_a_utf8_selection() {
+        let mut b = buffer("fixékeep");
+        b.set_cursor(3, false);
+        b.set_cursor(5, true);
+        b.insert_dictation(" \u{7} ");
+        assert_eq!(b.selection(), Some(3..5));
+        b.insert_dictation("the API");
+        assert_eq!(
+            (b.text(), b.cursor(), b.selection()),
+            ("fix the API keep", 12, None)
+        );
     }
 
     #[test]

@@ -231,6 +231,7 @@ impl Workspace {
             PromptInput::new(cx)
                 .multiline(true)
                 .borderless(true)
+                .dictation(|_| true)
                 .placeholder("What are we building?")
         });
         let plan_repo_input = cx.new(|cx| {
