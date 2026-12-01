@@ -37,6 +37,8 @@ pub struct TranscriptOptions {
     pub on_open_file: Option<OpenFileHandler>,
     /// Edit-prompt callback on user messages.
     pub on_edit_prompt: Option<EditPromptCallback>,
+    /// Worktree root directory used to display tool paths cleanly as relative paths.
+    pub worktree_root: Option<SharedString>,
 }
 
 /// One row of the transcript, addressed by where its content sits in the model.
@@ -51,6 +53,18 @@ pub enum RowKey {
         /// The block.
         block: usize,
     },
+    /// A contiguous run of 2+ consecutive `Edit`/`Write` tool calls collapsed into one grouped file-changes
+    /// card, spanning `(start_entry, start_block)` through `(end_entry, end_block)` inclusive.
+    EditGroup {
+        /// First assistant entry index in the run.
+        start_entry: usize,
+        /// First block index within `start_entry`.
+        start_block: usize,
+        /// Last assistant entry index in the run (inclusive).
+        end_entry: usize,
+        /// Last block index within `end_entry` (inclusive).
+        end_block: usize,
+    },
     /// How the assistant message `entries[i]` stopped, when it failed or was aborted.
     Stop(usize),
     /// A notice: `entries[i]`.
@@ -62,13 +76,57 @@ fn shows_stop(a: &AssistantEntry) -> bool {
         && (a.error.is_some() || matches!(a.stop_reason.as_deref(), Some("error" | "aborted")))
 }
 
+fn is_edit_tool_block(model: &SessionModel, block: &Block) -> bool {
+    let Block::ToolCall(id) = block else {
+        return false;
+    };
+    model
+        .tools
+        .get(id)
+        .is_some_and(|run| tool_card::is_file_edit_tool(&run.name))
+}
+
+struct PendingEditRun {
+    start_entry: usize,
+    start_block: usize,
+    end_entry: usize,
+    end_block: usize,
+    count: usize,
+}
+
+fn flush_edit_run(pending: &mut Option<PendingEditRun>, out: &mut Vec<RowKey>) {
+    let Some(run) = pending.take() else {
+        return;
+    };
+    if run.count <= 1 {
+        out.push(RowKey::Block {
+            entry: run.start_entry,
+            block: run.start_block,
+        });
+    } else {
+        out.push(RowKey::EditGroup {
+            start_entry: run.start_entry,
+            start_block: run.start_block,
+            end_entry: run.end_entry,
+            end_block: run.end_block,
+        });
+    }
+}
+
 /// Append the rows `model` shows to `out`, in transcript order. Blank text blocks (a block that has only started)
-/// get no row.
+/// get no row; 2+ consecutive `Edit`/`Write` tool calls collapse into a single [`RowKey::EditGroup`].
 pub fn build_rows(model: &SessionModel, out: &mut Vec<RowKey>) {
+    let mut pending_edits: Option<PendingEditRun> = None;
     for (i, entry) in model.entries.iter().enumerate() {
         match entry {
-            Entry::User { .. } => out.push(RowKey::User(i)),
-            Entry::Notice { .. } => out.push(RowKey::Notice(i)),
+            Entry::User { .. } => {
+                flush_edit_run(&mut pending_edits, out);
+                out.push(RowKey::User(i));
+            }
+            Entry::Notice { .. } => {
+                flush_edit_run(&mut pending_edits, out);
+                out.push(RowKey::Notice(i));
+            }
             Entry::Assistant(a) => {
                 for (b, block) in a.blocks.iter().enumerate() {
                     if let Block::Text(text) = block
@@ -76,14 +134,36 @@ pub fn build_rows(model: &SessionModel, out: &mut Vec<RowKey>) {
                     {
                         continue;
                     }
-                    out.push(RowKey::Block { entry: i, block: b });
+                    if is_edit_tool_block(model, block) {
+                        match &mut pending_edits {
+                            Some(run) => {
+                                run.end_entry = i;
+                                run.end_block = b;
+                                run.count += 1;
+                            }
+                            None => {
+                                pending_edits = Some(PendingEditRun {
+                                    start_entry: i,
+                                    start_block: b,
+                                    end_entry: i,
+                                    end_block: b,
+                                    count: 1,
+                                });
+                            }
+                        }
+                    } else {
+                        flush_edit_run(&mut pending_edits, out);
+                        out.push(RowKey::Block { entry: i, block: b });
+                    }
                 }
                 if shows_stop(a) {
+                    flush_edit_run(&mut pending_edits, out);
                     out.push(RowKey::Stop(i));
                 }
             }
         }
     }
+    flush_edit_run(&mut pending_edits, out);
 }
 
 fn assistant(model: &SessionModel, entry: usize) -> Option<&AssistantEntry> {
@@ -95,6 +175,36 @@ fn assistant(model: &SessionModel, entry: usize) -> Option<&AssistantEntry> {
 
 fn block(model: &SessionModel, entry: usize, index: usize) -> Option<&Block> {
     assistant(model, entry)?.blocks.get(index)
+}
+
+fn edit_group_ids(
+    model: &SessionModel,
+    start_entry: usize,
+    start_block: usize,
+    end_entry: usize,
+    end_block: usize,
+) -> Vec<&str> {
+    let mut ids = Vec::new();
+    for e in start_entry..=end_entry {
+        let Some(a) = assistant(model, e) else {
+            continue;
+        };
+        let b_start = if e == start_entry { start_block } else { 0 };
+        let b_end = if e == end_entry {
+            end_block.min(a.blocks.len().saturating_sub(1))
+        } else {
+            a.blocks.len().saturating_sub(1)
+        };
+        if b_start > b_end || a.blocks.is_empty() {
+            continue;
+        }
+        for blk in &a.blocks[b_start..=b_end] {
+            if let Block::ToolCall(id) = blk {
+                ids.push(id.as_str());
+            }
+        }
+    }
+    ids
 }
 
 /// Whether `key` draws the same thing in `old` as in `new`.
@@ -116,6 +226,19 @@ fn same(old: &SessionModel, new: &SessionModel, key: RowKey) -> bool {
                 Some(Block::ToolCall(id)) => old.tools.get(id) == new.tools.get(id),
                 _ => true,
             }
+        }
+        RowKey::EditGroup {
+            start_entry,
+            start_block,
+            end_entry,
+            end_block,
+        } => {
+            let old_ids = edit_group_ids(old, start_entry, start_block, end_entry, end_block);
+            let new_ids = edit_group_ids(new, start_entry, start_block, end_entry, end_block);
+            old_ids == new_ids
+                && new_ids
+                    .iter()
+                    .all(|id| old.tools.get(*id) == new.tools.get(*id))
         }
     }
 }
@@ -144,6 +267,8 @@ pub struct Transcript {
     scratch: Vec<RowKey>,
     markdown: Rc<RefCell<HashMap<RowKey, Rc<Vec<MdBlock>>>>>,
     open_tools: Rc<RefCell<HashSet<String>>>,
+    open_edit_groups: Rc<RefCell<HashMap<String, bool>>>,
+    open_edit_files: Rc<RefCell<HashSet<String>>>,
     open_thinking: Rc<RefCell<HashSet<RowKey>>>,
 }
 
@@ -159,6 +284,8 @@ impl Transcript {
             scratch: Vec::new(),
             markdown: Rc::default(),
             open_tools: Rc::default(),
+            open_edit_groups: Rc::default(),
+            open_edit_files: Rc::default(),
             open_thinking: Rc::default(),
         }
     }
@@ -179,6 +306,8 @@ impl Transcript {
         }
         if next.len() < old_len && model.entries.len() < self.model.entries.len() {
             self.open_tools.borrow_mut().clear();
+            self.open_edit_groups.borrow_mut().clear();
+            self.open_edit_files.borrow_mut().clear();
             self.open_thinking.borrow_mut().clear();
         }
         self.model = model;
@@ -209,8 +338,25 @@ impl Transcript {
     pub fn expand_all_tools(&self) {
         {
             let mut open = self.open_tools.borrow_mut();
+            let mut open_files = self.open_edit_files.borrow_mut();
             for id in self.model.tools.keys() {
                 open.insert(id.clone());
+                open_files.insert(id.clone());
+            }
+            let mut open_groups = self.open_edit_groups.borrow_mut();
+            for key in self.rows.iter() {
+                if let RowKey::EditGroup {
+                    start_entry,
+                    start_block,
+                    end_entry,
+                    end_block,
+                } = *key
+                    && let Some(first_id) =
+                        edit_group_ids(&self.model, start_entry, start_block, end_entry, end_block)
+                            .first()
+                {
+                    open_groups.insert((*first_id).to_owned(), true);
+                }
             }
         }
         self.state.remeasure();
@@ -219,6 +365,8 @@ impl Transcript {
     /// Collapse every tool card in the transcript and remeasure list heights.
     pub fn collapse_all_tools(&self) {
         self.open_tools.borrow_mut().clear();
+        self.open_edit_files.borrow_mut().clear();
+        self.open_edit_groups.borrow_mut().clear();
         self.state.remeasure();
     }
 
@@ -292,6 +440,8 @@ impl Transcript {
             rows: self.rows.clone(),
             markdown: self.markdown.clone(),
             open_tools: self.open_tools.clone(),
+            open_edit_groups: self.open_edit_groups.clone(),
+            open_edit_files: self.open_edit_files.clone(),
             open_thinking: self.open_thinking.clone(),
             state: self.state.clone(),
             view,
@@ -300,6 +450,7 @@ impl Transcript {
             select: opts.select,
             on_open_file: opts.on_open_file,
             on_edit_prompt: opts.on_edit_prompt,
+            worktree_root: opts.worktree_root,
         };
         div()
             .relative()
@@ -310,6 +461,19 @@ impl Transcript {
             .vertical_scrollbar(&self.state)
             .into_any_element()
     }
+}
+
+fn tool_run_search_text(run: &xctx_omp::ToolRun) -> String {
+    let mut s = format!("{} {}", tool_card::title(run), tool_card::summary(run));
+    if let Some(diff) = tool_card::edit_diff(run) {
+        s.push('\n');
+        s.push_str(diff);
+    }
+    if !run.output.is_empty() {
+        s.push('\n');
+        s.push_str(&run.output);
+    }
+    s
 }
 
 fn row_search_text(model: &SessionModel, key: RowKey) -> String {
@@ -330,17 +494,20 @@ fn row_search_text(model: &SessionModel, key: RowKey) -> String {
             Some(Block::ToolCall(id)) => model
                 .tools
                 .get(id)
-                .map(|run| {
-                    let mut s = format!("{} {}", tool_card::title(run), tool_card::summary(run));
-                    if !run.output.is_empty() {
-                        s.push('\n');
-                        s.push_str(&run.output);
-                    }
-                    s
-                })
+                .map(tool_run_search_text)
                 .unwrap_or_default(),
             _ => String::new(),
         },
+        RowKey::EditGroup {
+            start_entry,
+            start_block,
+            end_entry,
+            end_block,
+        } => edit_group_ids(model, start_entry, start_block, end_entry, end_block)
+            .into_iter()
+            .filter_map(|id| model.tools.get(id).map(tool_run_search_text))
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -451,6 +618,8 @@ struct RowContext {
     rows: Rc<Vec<RowKey>>,
     markdown: Rc<RefCell<HashMap<RowKey, Rc<Vec<MdBlock>>>>>,
     open_tools: Rc<RefCell<HashSet<String>>>,
+    open_edit_groups: Rc<RefCell<HashMap<String, bool>>>,
+    open_edit_files: Rc<RefCell<HashSet<String>>>,
     open_thinking: Rc<RefCell<HashSet<RowKey>>>,
     state: ListState,
     view: EntityId,
@@ -459,6 +628,7 @@ struct RowContext {
     select: Option<SelectContext>,
     on_open_file: Option<OpenFileHandler>,
     on_edit_prompt: Option<EditPromptCallback>,
+    worktree_root: Option<SharedString>,
 }
 
 impl RowContext {
@@ -585,6 +755,118 @@ impl RowContext {
                 Some(a) => stop_row(a, &theme),
                 None => div().into_any_element(),
             },
+            RowKey::EditGroup {
+                start_entry,
+                start_block,
+                end_entry,
+                end_block,
+            } => {
+                let runs: Vec<&xctx_omp::ToolRun> =
+                    edit_group_ids(&self.model, start_entry, start_block, end_entry, end_block)
+                        .into_iter()
+                        .filter_map(|id| self.model.tools.get(id))
+                        .collect();
+                if let Some(first) = runs.first() {
+                    let group_id = first.id.clone();
+                    let group_open_override =
+                        self.open_edit_groups.borrow().get(&group_id).copied();
+                    let open_files_snap = self.open_edit_files.borrow();
+                    let open_tools_snap = self.open_tools.borrow();
+
+                    let groups_cb = self.open_edit_groups.clone();
+                    let gid_cb = group_id.clone();
+                    let state_g = self.state.clone();
+                    let view = self.view;
+                    let on_toggle_group =
+                        Rc::new(move |next_open: bool, _: &mut _, cx: &mut App| {
+                            groups_cb.borrow_mut().insert(gid_cb.clone(), next_open);
+                            state_g.remeasure_items(ix..ix + 1);
+                            cx.notify(view);
+                        });
+
+                    let files_cb = self.open_edit_files.clone();
+                    let tools_cb = self.open_tools.clone();
+                    let state_f = self.state.clone();
+                    let on_toggle_file = Rc::new(
+                        move |file_key: String,
+                              all_ids: Vec<String>,
+                              auto_open_ids: Vec<String>,
+                              _: &mut _,
+                              cx: &mut App| {
+                            let mut open_files = files_cb.borrow_mut();
+                            let mut open_tools = tools_cb.borrow_mut();
+                            let was_open = open_files.contains(&file_key)
+                                || all_ids.iter().any(|id| open_tools.contains(id));
+                            if was_open {
+                                open_files.remove(&file_key);
+                                for id in &all_ids {
+                                    open_tools.remove(id);
+                                }
+                            } else {
+                                open_files.insert(file_key);
+                                for id in auto_open_ids {
+                                    open_tools.insert(id);
+                                }
+                            }
+                            drop(open_tools);
+                            drop(open_files);
+                            state_f.remeasure_items(ix..ix + 1);
+                            cx.notify(view);
+                        },
+                    );
+
+                    let tools_h = self.open_tools.clone();
+                    let state_h = self.state.clone();
+                    let on_toggle_hunk = Rc::new(move |id: String, _: &mut _, cx: &mut App| {
+                        toggle_tool(&tools_h, &id);
+                        state_h.remeasure_items(ix..ix + 1);
+                        cx.notify(view);
+                    });
+
+                    let tools_b = self.open_tools.clone();
+                    let state_b = self.state.clone();
+                    let on_set_file_hunks = Rc::new(
+                        move |ids: Vec<String>, open: bool, _: &mut _, cx: &mut App| {
+                            {
+                                let mut open_tools = tools_b.borrow_mut();
+                                for id in ids {
+                                    if open {
+                                        open_tools.insert(id);
+                                    } else {
+                                        open_tools.remove(&id);
+                                    }
+                                }
+                            }
+                            state_b.remeasure_items(ix..ix + 1);
+                            cx.notify(view);
+                        },
+                    );
+
+                    tool_card::edit_group_card(
+                        tool_card::EditGroupProps {
+                            group_id: &group_id,
+                            runs: &runs,
+                            group_open_override,
+                            open_files: &open_files_snap,
+                            open_tools: &open_tools_snap,
+                            on_toggle_group,
+                            on_toggle_file,
+                            on_toggle_hunk,
+                            on_set_file_hunks,
+                            copied: self.copied.as_deref(),
+                            on_copy: self.on_copy.clone(),
+                            on_open_file: self.on_open_file.clone(),
+                            worktree_root: self.worktree_root.as_deref(),
+                            select: self.select.as_ref(),
+                            row_ix: ix,
+                        },
+                        &mut seg_ix,
+                        &theme,
+                    )
+                } else {
+                    div().into_any_element()
+                }
+            }
             RowKey::Block { entry, block: b } => match block(&self.model, entry, b) {
                 Some(Block::Text(text)) => {
                     let parsed = self
@@ -595,7 +877,10 @@ impl RowContext {
                         .clone();
                     let next_same_entry = matches!(
                         self.rows.get(ix + 1),
-                        Some(RowKey::Block { entry: e, .. }) if *e == entry
+                        Some(
+                            RowKey::Block { entry: e, .. }
+                                | RowKey::EditGroup { start_entry: e, .. }
+                        ) if *e == entry
                     );
                     let is_turn_tail = !next_same_entry;
                     let copy_key = format!("assistant-{ix}");
@@ -669,7 +954,9 @@ impl RowContext {
                                 .top(px(-2.0))
                                 .right_0()
                                 .rounded(Theme::RADIUS_SM)
-                                .bg(theme.surface.alpha(0.92))
+                                .border_1()
+                                .border_color(theme.border_subtle.alpha(0.6))
+                                .bg(theme.glass(theme.overlay, 0.85))
                                 .when(!is_copied, |pill| {
                                     pill.opacity(0.0)
                                         .group_hover(group_name, |s| s.opacity(1.0))
@@ -689,7 +976,7 @@ impl RowContext {
                         let state = self.state.clone();
                         let view = self.view;
                         let id = id.clone();
-                        tool_card::card_interactive(
+                        tool_card::card_in_worktree(
                             run,
                             open,
                             Box::new(move |_, _, cx| {
@@ -700,6 +987,7 @@ impl RowContext {
                             self.copied.as_deref(),
                             self.on_copy.clone(),
                             self.on_open_file.clone(),
+                            self.worktree_root.as_deref(),
                             self.select.as_ref(),
                             ix,
                             &mut seg_ix,
@@ -734,16 +1022,7 @@ impl RowContext {
         theme: &Theme,
     ) -> AnyElement {
         let open = self.open_thinking.borrow().contains(&key);
-        let preview: SharedString = if text.trim().is_empty() {
-            "redacted".into()
-        } else {
-            text.lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .to_owned()
-                .into()
-        };
+        let preview: SharedString = clean_thinking_preview(text).into();
         let thinking = self.open_thinking.clone();
         let state = self.state.clone();
         let view = self.view;
@@ -774,9 +1053,13 @@ impl RowContext {
                 .mt(px(4.0))
                 .py(px(6.0))
                 .rounded_r(Theme::RADIUS_SM)
-                .bg(theme.raised.alpha(0.28))
+                .bg(if theme.is_translucent() {
+                    theme.raised.alpha(0.22)
+                } else {
+                    theme.raised.alpha(0.28)
+                })
                 .border_l_2()
-                .border_color(theme.border)
+                .border_color(theme.border.alpha(0.75))
                 .text_size(Theme::TEXT_SM)
                 .line_height(px(20.0))
                 .text_color(theme.text_muted)
@@ -853,12 +1136,72 @@ impl RowContext {
     }
 }
 
+/// Strip inline Markdown syntax from the first non-empty line of a thinking block so collapsed
+/// previews read as clean prose instead of raw `**headings**` or `` `code` ``.
+fn clean_thinking_preview(text: &str) -> String {
+    let Some(raw) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return "redacted".to_owned();
+    };
+    let mut s = raw.trim();
+    loop {
+        let trimmed = s
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start();
+        let trimmed = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+            .unwrap_or(trimmed)
+            .trim_start();
+        if trimmed.len() == s.len() {
+            break;
+        }
+        s = trimmed;
+    }
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if (c == '*' && next == Some('*'))
+            || (c == '_' && next == Some('_'))
+            || (c == '~' && next == Some('~'))
+        {
+            i += 2;
+            continue;
+        }
+        if c == '`' {
+            i += 1;
+            continue;
+        }
+        if c == '*' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = next.is_some_and(char::is_alphanumeric);
+            if prev_alnum != next_alnum {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        "redacted".to_owned()
+    } else {
+        collapsed
+    }
+}
+
 fn row_spacing(
     model: &SessionModel,
     prev: Option<RowKey>,
     curr: RowKey,
 ) -> (gpui::Pixels, gpui::Pixels) {
     let is_activity = |key: RowKey| match key {
+        RowKey::EditGroup { .. } => true,
         RowKey::Block { entry, block: b } => matches!(
             block(model, entry, b),
             Some(Block::ToolCall(_) | Block::Thinking(_))
@@ -872,11 +1215,11 @@ fn row_spacing(
     match (prev, curr) {
         (None, RowKey::User(_)) => (px(8.0), px(4.0)),
         (Some(_), RowKey::User(_)) => (px(18.0), px(4.0)),
-        (Some(p), c) if is_activity(p) && is_activity(c) => (px(2.0), px(1.0)),
+        (Some(p), c) if is_activity(p) && is_activity(c) => (px(2.5), px(2.5)),
         (Some(p), c) if is_activity(p) && is_text(c) => (px(10.0), px(2.0)),
         (Some(RowKey::User(_)), c) if is_text(c) => (px(10.0), px(2.0)),
-        (Some(RowKey::User(_)), c) if is_activity(c) => (px(8.0), px(1.0)),
-        (_, c) if is_activity(c) => (px(4.0), px(1.0)),
+        (Some(RowKey::User(_)), c) if is_activity(c) => (px(8.0), px(2.0)),
+        (_, c) if is_activity(c) => (px(4.0), px(2.0)),
         _ => (px(6.0), px(3.0)),
     }
 }
@@ -895,12 +1238,22 @@ fn user_row(
     let group_name: SharedString = format!("omp-user-group-{ix}").into();
     let has_actions = edit_btn.is_some() || copy_btn.is_some();
     let tint = if from_agent {
-        theme.raised.alpha(0.55)
+        if theme.is_translucent() {
+            theme.raised.alpha(0.30)
+        } else {
+            theme.raised.alpha(0.55)
+        }
+    } else if theme.is_translucent() {
+        theme.raised.alpha(0.48)
     } else {
-        theme.raised.alpha(0.88)
+        theme.raised.alpha(0.85)
     };
     let border = if from_agent {
-        theme.border_subtle
+        theme
+            .border_subtle
+            .alpha(if theme.is_translucent() { 0.55 } else { 1.0 })
+    } else if theme.is_translucent() {
+        theme.accent.alpha(0.28)
     } else {
         theme.border
     };
@@ -916,9 +1269,9 @@ fn user_row(
         .flex_col()
         .gap(px(5.0))
         .w_full()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(10.0))
+        .px(px(15.0))
+        .py(px(11.0))
+        .rounded(px(12.0))
         .bg(tint)
         .border_1()
         .border_color(border)
@@ -987,7 +1340,7 @@ fn image_tile(theme: &Theme) -> AnyElement {
         .rounded(Theme::RADIUS_SM)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.raised)
+        .bg(theme.glass(theme.raised, 0.50))
         .text_size(Theme::TEXT_XS)
         .text_color(theme.text_subtle)
         .child("image")
@@ -1030,7 +1383,11 @@ fn notice_row(
             colors.border
         })
         .bg(if tone == Tone::Neutral {
-            theme.raised.alpha(0.4)
+            if theme.is_translucent() {
+                theme.raised.alpha(0.28)
+            } else {
+                theme.raised.alpha(0.4)
+            }
         } else {
             colors.bg
         })
@@ -1186,5 +1543,113 @@ mod tests {
         t.set_model(Arc::new(SessionModel::default()));
         assert_eq!(t.state.item_count(), 0);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn thinking_preview_strips_markdown_markers() {
+        assert_eq!(
+            clean_thinking_preview("**Refining OMP View Transparency**\n\nMore details"),
+            "Refining OMP View Transparency"
+        );
+        assert_eq!(
+            clean_thinking_preview("### Inspecting `background_appearance` in *xctx_ui*"),
+            "Inspecting background_appearance in xctx_ui"
+        );
+        assert_eq!(
+            clean_thinking_preview("> - __Bold__ and ~~old~~"),
+            "Bold and old"
+        );
+        assert_eq!(clean_thinking_preview("   \n  "), "redacted");
+    }
+
+    #[test]
+    fn consecutive_edits_group_into_one_row_while_single_edit_stays_a_block() {
+        use serde_json::json;
+        use xctx_omp::{ToolRun, ToolState};
+
+        let edit = |id: &str, path: &str, diff: &str| ToolRun {
+            id: id.into(),
+            name: "edit".into(),
+            args: json!({"path": path}),
+            state: ToolState::Done,
+            output: String::new(),
+            details: json!({"diff": diff}),
+        };
+        let bash = |id: &str| ToolRun {
+            id: id.into(),
+            name: "bash".into(),
+            args: json!({"command": "cargo test"}),
+            state: ToolState::Done,
+            output: String::new(),
+            details: serde_json::Value::Null,
+        };
+
+        // Single edit stays a standalone RowKey::Block.
+        let mut single = model(vec![reply(vec![Block::ToolCall("e1".into())])]);
+        single
+            .tools
+            .insert("e1".into(), edit("e1", "src/a.rs", "-a\n+b\n"));
+        let mut rows = Vec::new();
+        build_rows(&single, &mut rows);
+        assert_eq!(rows, [RowKey::Block { entry: 0, block: 0 }]);
+
+        // 2+ consecutive edits (even across consecutive assistant turns) coalesce into one EditGroup,
+        // while a non-edit tool breaks the run.
+        let mut grouped = model(vec![
+            reply(vec![
+                Block::Thinking("plan".into()),
+                Block::ToolCall("e1".into()),
+                Block::Text("  ".into()),
+                Block::ToolCall("e2".into()),
+            ]),
+            reply(vec![
+                Block::ToolCall("e3".into()),
+                Block::ToolCall("b1".into()),
+                Block::ToolCall("e4".into()),
+            ]),
+        ]);
+        grouped
+            .tools
+            .insert("e1".into(), edit("e1", "src/view.rs", "-1|a\n+1|b\n"));
+        grouped
+            .tools
+            .insert("e2".into(), edit("e2", "src/view.rs", "-2|c\n+2|d\n"));
+        grouped
+            .tools
+            .insert("e3".into(), edit("e3", "src/split.rs", "-3|x\n+3|y\n"));
+        grouped.tools.insert("b1".into(), bash("b1"));
+        grouped
+            .tools
+            .insert("e4".into(), edit("e4", "src/render.rs", "+4|z\n"));
+
+        rows.clear();
+        build_rows(&grouped, &mut rows);
+        assert_eq!(
+            rows,
+            [
+                RowKey::Block { entry: 0, block: 0 },
+                RowKey::EditGroup {
+                    start_entry: 0,
+                    start_block: 1,
+                    end_entry: 1,
+                    end_block: 0,
+                },
+                RowKey::Block { entry: 1, block: 1 },
+                RowKey::Block { entry: 1, block: 2 },
+            ]
+        );
+
+        // Mutating an edit inside the group invalidates the EditGroup row at index 1.
+        let mut updated = grouped.clone();
+        updated.tools.get_mut("e2").unwrap().details = json!({"diff": "-2|c\n+2|updated\n"});
+        let mut rows_after = Vec::new();
+        build_rows(&updated, &mut rows_after);
+        assert_eq!(first_change(&grouped, &rows, &updated, &rows_after), 1);
+
+        // Search finds filenames and diff lines inside the EditGroup row.
+        let mut transcript = Transcript::new();
+        transcript.set_model(Arc::new(updated));
+        assert_eq!(transcript.search_rows("split.rs"), vec![1]);
+        assert_eq!(transcript.search_rows("updated"), vec![1]);
     }
 }

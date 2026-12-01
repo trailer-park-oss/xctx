@@ -372,7 +372,7 @@ impl SplitView {
             .rounded(Theme::RADIUS_LG)
             .border_1()
             .border_color(if focused {
-                theme.accent
+                theme.glass(theme.accent, 0.72)
             } else {
                 theme.border_subtle
             })

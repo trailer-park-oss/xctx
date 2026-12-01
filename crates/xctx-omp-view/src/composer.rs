@@ -145,6 +145,7 @@ impl Composer {
             },
         );
         let edits = cx.observe(&input, |this: &mut Self, _, cx| this.on_edit(cx));
+        cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
         Composer {
             sink,
             input,
@@ -562,10 +563,10 @@ impl Composer {
             .flex_col()
             .w_full()
             .py(px(4.0))
-            .rounded(px(8.0))
+            .rounded(px(10.0))
             .border_1()
-            .border_color(theme.border_strong)
-            .bg(theme.overlay)
+            .border_color(theme.border_strong.alpha(0.78))
+            .bg(theme.glass(theme.overlay, 0.90))
             .shadow_md()
             .children(rows.into_iter().enumerate().map(|(i, (label, detail))| {
                 let selected = i == self.menu_index;
@@ -631,8 +632,8 @@ impl Composer {
                     .pr(Theme::SPACE_1)
                     .rounded(Theme::RADIUS_FULL)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.raised)
+                    .border_color(theme.border.alpha(0.75))
+                    .bg(theme.glass(theme.raised, 0.56))
                     .child(
                         Badge::new(match kind {
                             Queue::Steering => "steer",

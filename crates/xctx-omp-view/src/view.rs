@@ -61,8 +61,10 @@ pub struct OmpView {
     spinner: Entity<Spinner>,
     clock: Entity<WorkingClock>,
     meter: TurnMeter,
-    /// The folder the pane runs in and its git branch, shown in the footer.
+    /// The folder the pane runs in and its git branch, shown in the empty state.
     location: Option<(SharedString, Option<SharedString>)>,
+    /// Full path of the pane's worktree root, used to shorten absolute paths on tool cards.
+    worktree_root: Option<SharedString>,
     models: Option<Vec<ModelChoice>>,
     model_filter: Entity<PromptInput>,
     menu: Option<HudMenu>,
@@ -255,6 +257,7 @@ impl OmpView {
             clock: cx.new(|_| WorkingClock::new()),
             meter: TurnMeter::default(),
             location: None,
+            worktree_root: None,
             models: None,
             model_filter,
             menu: None,
@@ -288,6 +291,7 @@ impl OmpView {
             rename_input,
             focus_handle: cx.focus_handle(),
         };
+        cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
         this.set_session(session, cx);
         this
     }
@@ -563,6 +567,8 @@ impl OmpView {
 
     /// Show where the pane runs: the folder (its last component is shown) and the git branch checked out there.
     pub fn set_location(&mut self, folder: &str, branch: Option<&str>, cx: &mut Context<Self>) {
+        let trimmed = folder.trim().trim_end_matches('/');
+        self.worktree_root = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
         let name = std::path::Path::new(folder)
             .file_name()
             .map_or_else(|| folder.to_owned(), |n| n.to_string_lossy().into_owned());
@@ -644,14 +650,14 @@ impl OmpView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return SharedString::from(clip_title(name, 48));
+            return SharedString::from(clip_title(name, 96));
         }
         if let Some(active) = self
             .sessions
             .iter()
             .find(|s| s.active && !s.title.trim().is_empty())
         {
-            return SharedString::from(clip_title(active.title.trim(), 48));
+            return SharedString::from(clip_title(active.title.trim(), 96));
         }
         for entry in &self.session.entries {
             if let Entry::User {
@@ -661,7 +667,7 @@ impl OmpView {
             } = entry
                 && let Some(line) = text.lines().find(|l| !l.trim().is_empty())
             {
-                return SharedString::from(clip_title(line.trim(), 48));
+                return SharedString::from(clip_title(line.trim(), 96));
             }
         }
         "New session".into()
@@ -712,21 +718,21 @@ impl OmpView {
             .flex_none()
             .items_center()
             .gap(px(5.0))
-            .h(px(24.0))
+            .h(px(22.0))
             .px(Theme::SPACE_2)
-            .rounded(Theme::RADIUS_SM)
+            .rounded(px(6.0))
             .border_1()
             .border_color(if changes_selected {
                 theme.accent.alpha(0.55)
             } else if change_count > 0 {
-                theme.border_subtle
+                theme.border_subtle.alpha(0.75)
             } else {
                 gpui::transparent_black()
             })
             .bg(if changes_selected {
                 theme.selection
             } else if change_count > 0 {
-                theme.raised.alpha(0.55)
+                theme.glass(theme.raised, 0.44)
             } else {
                 gpui::transparent_black()
             })
@@ -791,11 +797,11 @@ impl OmpView {
             .items_center()
             .gap(Theme::SPACE_1)
             .w_full()
-            .h(px(34.0))
+            .h(px(32.0))
             .px(Theme::SPACE_3)
             .border_b_1()
-            .border_color(theme.border_subtle.alpha(0.75))
-            .bg(theme.surface)
+            .border_color(theme.border_subtle.alpha(0.45))
+            .bg(theme.glass(theme.surface, 0.0))
             .child(
                 div()
                     .flex()
@@ -811,9 +817,9 @@ impl OmpView {
                             .min_w_0()
                             .items_center()
                             .gap(px(5.0))
-                            .h(px(24.0))
+                            .h(px(22.0))
                             .px(Theme::SPACE_2)
-                            .rounded(Theme::RADIUS_SM)
+                            .rounded(px(6.0))
                             .when(self.sessions_open, |d| d.bg(theme.selection))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
@@ -910,7 +916,7 @@ impl OmpView {
                     .w(px(1.0))
                     .h(px(14.0))
                     .mx(px(2.0))
-                    .bg(theme.border_subtle),
+                    .bg(theme.border_subtle.alpha(0.55)),
             )
             .child(
                 Button::new("omp-search-toggle", "")
@@ -1012,8 +1018,8 @@ impl OmpView {
                 .px(Theme::SPACE_3)
                 .py(px(4.0))
                 .border_b_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.raised)
+                .border_color(theme.border_subtle.alpha(0.6))
+                .bg(theme.glass(theme.raised, 0.52))
                 .child(
                     Icon::new(IconName::Search)
                         .size(IconSize::Xs)
@@ -1084,12 +1090,13 @@ impl OmpView {
                 .debug_selector(|| "omp-working".to_owned())
                 .flex()
                 .items_center()
-                .gap(Theme::SPACE_1)
+                .gap(px(6.0))
                 .child(self.spinner.clone())
                 .child(
                     div()
-                        .text_size(Theme::TEXT_SM)
-                        .text_color(theme.text_muted)
+                        .text_size(Theme::TEXT_XS)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text)
                         .child(if session.compacting {
                             "Compacting"
                         } else {
@@ -1101,6 +1108,7 @@ impl OmpView {
                     Button::new("omp-stop", "Stop")
                         .variant(ButtonVariant::Danger)
                         .size(ButtonSize::Compact)
+                        .rounded_full()
                         .tooltip("Stop the turn (Esc)")
                         .selector("omp-stop")
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OmpIntent::Abort))),
@@ -1159,9 +1167,9 @@ impl OmpView {
                 .gap(Theme::SPACE_2)
                 .w_full()
                 .h(px(30.0))
-                .px(Theme::SPACE_3)
+                .px(px(12.0))
                 .border_b_1()
-                .border_color(theme.border_subtle)
+                .border_color(theme.border_subtle.alpha(0.45))
                 .children(working)
                 .children(needs_you)
                 .children(todos)
@@ -1191,10 +1199,10 @@ impl OmpView {
                 .child(
                     div()
                         .relative()
-                        .w(px(44.0))
-                        .h(px(5.0))
+                        .w(px(48.0))
+                        .h(px(4.0))
                         .rounded_full()
-                        .bg(theme.border_strong.alpha(0.45))
+                        .bg(theme.border_strong.alpha(0.35))
                         .overflow_hidden()
                         .child(
                             div()
@@ -1240,60 +1248,132 @@ impl OmpView {
     }
 
     /// The Send buttons: Steer and Follow up while the agent runs, Send when it is idle.
-    fn render_send(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Sized to match the footer's 24px picker controls with clean translucent disabled states.
+    fn render_send(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let sendable = self.composer.read(cx).can_send(cx);
+        let pill = |id: &'static str,
+                    label: &'static str,
+                    icon: Option<IconName>,
+                    primary: bool,
+                    tip: &'static str,
+                    on_click: Box<dyn Fn(&mut App)>| {
+            let (bg, bg_hover, fg, border) = if primary {
+                if sendable {
+                    (
+                        theme.accent,
+                        theme.accent_hover,
+                        theme.on_accent,
+                        theme.accent,
+                    )
+                } else {
+                    (
+                        theme
+                            .accent
+                            .alpha(if theme.is_translucent() { 0.14 } else { 0.22 }),
+                        theme
+                            .accent
+                            .alpha(if theme.is_translucent() { 0.14 } else { 0.22 }),
+                        theme.accent.alpha(0.62),
+                        theme.accent.alpha(0.28),
+                    )
+                }
+            } else if sendable {
+                (
+                    theme.glass(theme.surface, 0.48),
+                    theme.hover,
+                    theme.text,
+                    theme.border.alpha(0.85),
+                )
+            } else {
+                (
+                    gpui::transparent_black(),
+                    gpui::transparent_black(),
+                    theme.text_subtle,
+                    theme.border_subtle.alpha(0.65),
+                )
+            };
+            let mut el = div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .text_color(fg)
+                .text_size(Theme::TEXT_XS)
+                .font_weight(if primary {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .whitespace_nowrap()
+                .tooltip(move |_, cx| Tooltip::view(tip, cx))
+                .children(icon.map(|ic| Icon::new(ic).size(IconSize::Xs).color(fg)))
+                .child(label);
+            if sendable {
+                el =
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(bg_hover))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_click(cx);
+                        });
+            }
+            el
+        };
+
         if self.session.is_running() {
             let composer_follow = self.composer.clone();
             let composer_steer = self.composer.clone();
             div()
                 .flex()
                 .flex_none()
-                .gap(Theme::SPACE_1)
-                .child(
-                    Button::new("omp-send-follow-up", "Follow up")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .rounded_full()
-                        .tooltip("Queue for when the turn ends (Alt+Enter)")
-                        .disabled(!sendable)
-                        .selector("omp-send-follow-up")
-                        .on_click(move |_, _, cx| {
-                            composer_follow
-                                .update(cx, |c, cx| c.submit(WhileRunning::FollowUp, cx));
-                        }),
-                )
-                .child(
-                    Button::new("omp-send-steer", "Steer")
-                        .icon(IconName::Send)
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Compact)
-                        .rounded_full()
-                        .tooltip("Interrupt at the next step (Enter)")
-                        .disabled(!sendable)
-                        .selector("omp-send-steer")
-                        .on_click(move |_, _, cx| {
-                            composer_steer.update(cx, |c, cx| c.submit(WhileRunning::Steer, cx));
-                        }),
-                )
+                .items_center()
+                .gap(px(6.0))
+                .child(pill(
+                    "omp-send-follow-up",
+                    "Follow up",
+                    None,
+                    false,
+                    "Queue for when the turn ends (Alt+Enter)",
+                    Box::new(move |cx| {
+                        composer_follow.update(cx, |c, cx| c.submit(WhileRunning::FollowUp, cx));
+                    }),
+                ))
+                .child(pill(
+                    "omp-send-steer",
+                    "Steer",
+                    Some(IconName::Send),
+                    true,
+                    "Interrupt at the next step (Enter)",
+                    Box::new(move |cx| {
+                        composer_steer.update(cx, |c, cx| c.submit(WhileRunning::Steer, cx));
+                    }),
+                ))
                 .into_any_element()
         } else {
             let composer = self.composer.clone();
             div()
                 .flex()
                 .flex_none()
-                .child(
-                    Button::new("omp-send", "Send")
-                        .icon(IconName::Send)
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Compact)
-                        .rounded_full()
-                        .tooltip("Send (Enter)")
-                        .disabled(!sendable)
-                        .selector("omp-send")
-                        .on_click(move |_, _, cx| {
-                            composer.update(cx, |c, cx| c.submit(WhileRunning::Steer, cx));
-                        }),
-                )
+                .items_center()
+                .child(pill(
+                    "omp-send",
+                    "Send",
+                    Some(IconName::Send),
+                    true,
+                    "Send (Enter)",
+                    Box::new(move |cx| {
+                        composer.update(cx, |c, cx| c.submit(WhileRunning::Steer, cx));
+                    }),
+                ))
                 .into_any_element()
         }
     }
@@ -1324,6 +1404,11 @@ impl OmpView {
         let hover = theme.hover;
         let cost_zero = session.stats.cost <= 0.0;
 
+        let picker_bg = if theme.is_translucent() {
+            theme.surface.alpha(0.38)
+        } else {
+            theme.surface.alpha(0.55)
+        };
         let model_picker = div()
             .id("omp-hud-model")
             .debug_selector(|| "omp-hud-model".to_owned())
@@ -1335,17 +1420,17 @@ impl OmpView {
             .gap(px(5.0))
             .h(px(24.0))
             .px(Theme::SPACE_2)
-            .rounded(px(6.0))
+            .rounded(px(7.0))
             .border_1()
             .border_color(if model_open {
                 theme.accent.alpha(0.6)
             } else {
-                theme.border_subtle
+                theme.border_subtle.alpha(0.65)
             })
             .bg(if model_open {
                 theme.selection
             } else {
-                theme.surface.alpha(0.55)
+                picker_bg
             })
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -1377,17 +1462,17 @@ impl OmpView {
                 .gap(px(4.0))
                 .h(px(24.0))
                 .px(Theme::SPACE_2)
-                .rounded(px(6.0))
+                .rounded(px(7.0))
                 .border_1()
                 .border_color(if effort_open {
                     theme.accent.alpha(0.6)
                 } else {
-                    theme.border_subtle
+                    theme.border_subtle.alpha(0.65)
                 })
                 .bg(if effort_open {
                     theme.selection
                 } else {
-                    theme.surface.alpha(0.55)
+                    picker_bg
                 })
                 .tooltip(|_, cx| Tooltip::view("Thinking effort", cx))
                 .child(
@@ -1413,6 +1498,56 @@ impl OmpView {
             el
         };
 
+        let mode_chip = |id: &'static str,
+                         label: &'static str,
+                         active: bool,
+                         tip: &'static str,
+                         on_toggle: Box<dyn Fn(&mut App)>| {
+            let hover_bg = if active {
+                theme.accent.alpha(0.28)
+            } else {
+                hover
+            };
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(24.0))
+                .px(Theme::SPACE_2)
+                .rounded(px(7.0))
+                .border_1()
+                .border_color(if active {
+                    theme.accent.alpha(0.55)
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if active {
+                    theme.selection
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(Theme::TEXT_XS)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { theme.text } else { theme.text_muted })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |_, cx| Tooltip::view(tip, cx))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_toggle(cx);
+                })
+                .child(label)
+        };
+        let fast_view = cx.weak_entity();
+        let slow_view = cx.weak_entity();
+
         div()
             .debug_selector(|| "omp-footer".to_owned())
             .flex()
@@ -1420,39 +1555,43 @@ impl OmpView {
             .items_center()
             .gap(px(6.0))
             .w_full()
-            .h(px(38.0))
-            .px(px(10.0))
+            .h(px(40.0))
+            .px(px(12.0))
             .border_t_1()
-            .border_color(theme.border_subtle.alpha(0.6))
+            .border_color(theme.border_subtle.alpha(0.45))
             .child(model_picker)
             .child(effort_picker)
-            .child(
-                Button::new("omp-hud-fast", "Fast")
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .selected(fast_active)
-                    .tooltip("Toggle fast mode")
-                    .selector("omp-hud-fast")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(OmpIntent::SetFastMode {
-                            enabled: !fast_active,
-                        });
-                    })),
-            )
-            .when(show_slow, |row| {
-                row.child(
-                    Button::new("omp-hud-slow", "Slow")
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .selected(slow_active)
-                        .tooltip("Toggle slow mode")
-                        .selector("omp-hud-slow")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(OmpIntent::SetSlowMode {
-                                enabled: !slow_active,
+            .child(mode_chip(
+                "omp-hud-fast",
+                "Fast",
+                fast_active,
+                "Toggle fast mode",
+                Box::new(move |cx| {
+                    fast_view
+                        .update(cx, |_, cx| {
+                            cx.emit(OmpIntent::SetFastMode {
+                                enabled: !fast_active,
                             });
-                        })),
-                )
+                        })
+                        .ok();
+                }),
+            ))
+            .when(show_slow, |row| {
+                row.child(mode_chip(
+                    "omp-hud-slow",
+                    "Slow",
+                    slow_active,
+                    "Toggle slow mode",
+                    Box::new(move |cx| {
+                        slow_view
+                            .update(cx, |_, cx| {
+                                cx.emit(OmpIntent::SetSlowMode {
+                                    enabled: !slow_active,
+                                });
+                            })
+                            .ok();
+                    }),
+                ))
             })
             .child(div().flex_1().min_w_0())
             .children(inline_context)
@@ -1462,7 +1601,7 @@ impl OmpView {
                         .w(px(1.0))
                         .h(px(12.0))
                         .mx(px(2.0))
-                        .bg(theme.border_subtle),
+                        .bg(theme.border_subtle.alpha(0.55)),
                 )
             })
             .child(
@@ -1497,7 +1636,7 @@ impl OmpView {
                 self.composer.read(cx).input(),
                 cx,
             ))
-            .child(div().pl(px(4.0)).child(self.render_send(cx)))
+            .child(div().pl(px(4.0)).child(self.render_send(theme, cx)))
     }
 
     fn render_menu(&self, menu: HudMenu, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1617,7 +1756,7 @@ impl OmpView {
                                 .px(Theme::SPACE_2)
                                 .py(px(3.0))
                                 .rounded(Theme::RADIUS_SM)
-                                .bg(theme.surface)
+                                .bg(theme.glass(theme.surface, 0.50))
                                 .border_1()
                                 .border_color(theme.border_subtle)
                                 .child(
@@ -1642,10 +1781,10 @@ impl OmpView {
                     .w_full()
                     .max_w(px(880.0))
                     .mx_auto()
-                    .rounded(px(10.0))
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(theme.border_strong)
-                    .bg(theme.overlay)
+                    .border_color(theme.border_strong.alpha(0.75))
+                    .bg(theme.glass(theme.overlay, 0.90))
                     .shadow_md()
                     .overflow_hidden()
                     .child(inner),
@@ -1668,9 +1807,9 @@ impl OmpView {
                         .h(px(20.0))
                         .px(px(6.0))
                         .rounded(px(5.0))
-                        .bg(theme.raised)
+                        .bg(theme.glass(theme.raised, 0.62))
                         .border_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border.alpha(0.75))
                         .font_family("Menlo")
                         .text_size(Theme::TEXT_XS)
                         .text_color(theme.meta)
@@ -1691,9 +1830,9 @@ impl OmpView {
                 .px(px(10.0))
                 .py(px(3.0))
                 .rounded_full()
-                .bg(theme.raised.alpha(0.7))
+                .bg(theme.glass(theme.raised, 0.45))
                 .border_1()
-                .border_color(theme.border_subtle)
+                .border_color(theme.border_subtle.alpha(0.7))
                 .text_size(Theme::TEXT_XS)
                 .child(
                     Icon::new(IconName::Folder)
@@ -1760,10 +1899,14 @@ impl OmpView {
                     .mt(px(4.0))
                     .px(px(16.0))
                     .py(px(10.0))
-                    .rounded(px(10.0))
-                    .bg(theme.raised.alpha(0.35))
+                    .rounded(px(12.0))
+                    .bg(if theme.is_translucent() {
+                        theme.raised.alpha(0.28)
+                    } else {
+                        theme.raised.alpha(0.35)
+                    })
                     .border_1()
-                    .border_color(theme.border_subtle.alpha(0.75))
+                    .border_color(theme.border_subtle.alpha(0.6))
                     .child(hint("/", "Run slash commands"))
                     .child(hint("@", "Reference a file in the workspace"))
                     .child(hint(
@@ -1815,6 +1958,7 @@ impl Render for OmpView {
                     select: Some(select_ctx.clone()),
                     on_open_file: self.open_file.clone(),
                     on_edit_prompt: Some(on_edit_prompt),
+                    worktree_root: self.worktree_root.clone(),
                 },
             )
         };
@@ -2014,6 +2158,17 @@ impl Render for OmpView {
             let composer = self.composer.read(cx);
             (composer.mode(cx), composer.is_focused(window, cx))
         };
+        let dock_border = if mode.label().is_some() {
+            mode_border(mode, focused, &theme).alpha(0.88)
+        } else if focused {
+            theme
+                .accent
+                .alpha(if theme.is_translucent() { 0.42 } else { 0.65 })
+        } else {
+            theme
+                .border
+                .alpha(if theme.is_translucent() { 0.55 } else { 1.0 })
+        };
         let dock = div()
             .debug_selector(|| "omp-dock".to_owned())
             .flex()
@@ -2022,19 +2177,19 @@ impl Render for OmpView {
             .w_full()
             .max_w(px(880.0))
             .mx_auto()
-            .rounded(px(12.0))
+            .rounded(px(14.0))
             .border_1()
             .when(mode.label().is_some(), |dock| dock.border_2())
-            .border_color(mode_border(mode, focused, &theme))
-            .bg(theme.raised)
-            .shadow_md()
+            .border_color(dock_border)
+            .bg(theme.glass(theme.raised, 0.56))
+            .shadow_sm()
             .overflow_hidden()
             .children(self.render_rail(&theme, cx))
             .child(
                 div()
                     .px(px(14.0))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
+                    .pt(px(10.0))
+                    .pb(px(6.0))
                     .child(self.composer.clone()),
             )
             .child(self.render_footer(&theme, cx));
@@ -2051,7 +2206,7 @@ impl Render for OmpView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme.surface)
+            .bg(theme.glass(theme.surface, 0.0))
             .text_color(theme.text)
             .border_1()
             .border_color(gpui::transparent_black())
@@ -2134,6 +2289,7 @@ impl Render for OmpView {
                                             .icon(IconName::ChevronDown)
                                             .variant(ButtonVariant::Secondary)
                                             .size(ButtonSize::Compact)
+                                            .rounded_full()
                                             .selector("omp-scroll-bottom")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.transcript.scroll_to_end();

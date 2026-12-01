@@ -191,7 +191,8 @@ impl Render for WorkingClock {
             .unwrap_or_default();
         div()
             .debug_selector(|| "omp-working-elapsed".to_owned())
-            .text_size(Theme::TEXT_SM)
+            .font_family("Menlo")
+            .text_size(Theme::TEXT_XS)
             .text_color(theme.meta)
             .child(label)
     }

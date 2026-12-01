@@ -1056,3 +1056,227 @@ fn session_controls_open_file_export_and_new_session_work(cx: &mut TestAppContex
     click(cx, "omp-action-export");
     assert_eq!(intents(&host, cx), [OmpIntent::ExportHtml]);
 }
+
+#[gpui::test]
+fn translucent_theme_toggles_cleanly_on_a_live_omp_view(cx: &mut TestAppContext) {
+    let model = replay("plain");
+    let (host, cx) = host(cx, model);
+    let view = view(&host, cx);
+    view.update(cx, |v, cx| {
+        v.set_location("/Users/dev/worktrees/demo", Some("feat/glass"), cx);
+    });
+    cx.run_until_parked();
+
+    for theme in [
+        Theme::dark().translucent(),
+        Theme::light().translucent(),
+        Theme::dark(),
+    ] {
+        cx.update(|_, app| app.set_global(theme));
+        cx.run_until_parked();
+        for selector in [
+            "omp-view",
+            "omp-session-bar",
+            "omp-user-message",
+            "omp-thinking",
+            "omp-tool-read",
+            "omp-dock",
+            "omp-footer",
+            "omp-send",
+        ] {
+            assert!(shown(cx, selector), "{selector} missing under {theme:?}");
+        }
+    }
+}
+
+#[gpui::test]
+fn consecutive_edits_render_as_grouped_file_card_with_expand_copy_and_open(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let base = "/Users/dev/projects/pixel-workspace-mac/crates";
+    let view_path = format!("{base}/xctx-omp-view/src/view.rs");
+    let split_path = format!("{base}/xctx-ui/src/split_view.rs");
+    let render_path = format!("{base}/xctx-omp-view/tests/render.rs");
+
+    let mut model = SessionModel::new();
+    let mut blocks = Vec::new();
+    for i in 1..=5usize {
+        let id = format!("ev-{i}");
+        model.tools.insert(
+            id.clone(),
+            ToolRun {
+                id: id.clone(),
+                name: "edit".into(),
+                args: json!({"path": view_path}),
+                state: ToolState::Done,
+                output: "ok".into(),
+                details: json!({
+                    "firstChangedLine": (i * 100).to_string(),
+                    "diff": format!("-{}|old_{i}\n+{}|new_{i}\n", i * 100, i * 100),
+                }),
+            },
+        );
+        blocks.push(Block::ToolCall(id));
+    }
+    model.tools.insert(
+        "es-1".into(),
+        ToolRun {
+            id: "es-1".into(),
+            name: "edit".into(),
+            args: json!({"path": split_path}),
+            state: ToolState::Done,
+            output: "ok".into(),
+            details: json!({
+                "firstChangedLine": 375,
+                "diff": "-375|theme.accent\n+375|theme.glass(theme.accent, 0.72)\n",
+            }),
+        },
+    );
+    blocks.push(Block::ToolCall("es-1".into()));
+
+    model.tools.insert(
+        "er-1".into(),
+        ToolRun {
+            id: "er-1".into(),
+            name: "edit".into(),
+            args: json!({"path": render_path}),
+            state: ToolState::Done,
+            output: "ok".into(),
+            details: json!({
+                "firstChangedLine": 1060,
+                "diff": "+1060|fn new_test() {}\n",
+            }),
+        },
+    );
+    blocks.push(Block::ToolCall("er-1".into()));
+
+    model.entries.push(Entry::Assistant(AssistantEntry {
+        message_id: "m1".into(),
+        blocks,
+        streaming: false,
+        ..AssistantEntry::default()
+    }));
+
+    let (host, cx) = host(cx, model);
+    let view = view(&host, cx);
+    let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened_cb = opened.clone();
+    view.update(cx, |v, _cx| {
+        v.set_open_file_handler(Rc::new(move |path, _, _| {
+            opened_cb.borrow_mut().push(path.to_owned());
+        }));
+    });
+    cx.update(|_, app| app.set_global(Theme::dark().translucent()));
+    cx.run_until_parked();
+
+    // 7 consecutive edits across 3 files collapse into 1 grouped card showing 3 unique file rows.
+    assert!(shown(cx, "omp-edit-group"));
+    assert!(shown(cx, "omp-edit-group-header"));
+    assert!(shown(cx, "omp-edit-file-0"));
+    assert!(shown(cx, "omp-edit-file-1"));
+    assert!(shown(cx, "omp-edit-file-2"));
+    assert!(!shown(cx, "omp-tool-edit"));
+    assert!(!shown(cx, "omp-tool-expanded"));
+
+    // Clicking a 1-edit file row expands its diff directly; clicking again collapses it.
+    click(cx, "omp-edit-file-1");
+    assert!(shown(cx, "omp-tool-expanded"));
+    click(cx, "omp-edit-file-1");
+    assert!(!shown(cx, "omp-tool-expanded"));
+
+    // Clicking the 5-edit file row opens its scannable hunk list without flooding all 5 diffs.
+    click(cx, "omp-edit-file-0");
+    assert!(shown(cx, "omp-edit-hunk-ev-1"));
+    assert!(shown(cx, "omp-edit-hunk-ev-5"));
+    assert!(!shown(cx, "omp-tool-expanded"));
+
+    // Expanding a single hunk shows its diff; bulk toggle expands/hides all hunks in that file.
+    click(cx, "omp-edit-hunk-ev-2");
+    assert!(shown(cx, "omp-tool-expanded"));
+    click(cx, "omp-edit-hunks-toggle-0");
+    assert!(shown(cx, "omp-tool-expanded"));
+    click(cx, "omp-edit-hunks-toggle-0");
+    assert!(!shown(cx, "omp-tool-expanded"));
+
+    // Copy file diff and copy all group diffs work without toggling expansion.
+    click(cx, "omp-copy-edit-file-0");
+    let file_clip = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("file diff copied");
+    assert!(file_clip.contains("new_1") && file_clip.contains("new_5"));
+
+    click(cx, "omp-copy-edit-group");
+    let group_clip = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("group diff copied");
+    assert!(group_clip.contains("view.rs"));
+    assert!(group_clip.contains("split_view.rs"));
+    assert!(group_clip.contains("render.rs"));
+
+    // Open-file button on a file row passes the original raw path to the host.
+    click(cx, "omp-open-tool-es-1");
+    assert_eq!(opened.borrow().as_slice(), [split_path.as_str()]);
+
+    // Collapsing the group header folds the entire file list to one line.
+    click(cx, "omp-edit-group-header");
+    assert!(!shown(cx, "omp-edit-file-0"));
+    click(cx, "omp-edit-group-header");
+    assert!(shown(cx, "omp-edit-file-0"));
+
+    // Session bar Expand / Collapse all tools opens and closes all diffs inside the edit group.
+    click(cx, "omp-tools-toggle");
+    assert!(shown(cx, "omp-tool-expanded"));
+    click(cx, "omp-tools-toggle");
+    assert!(!shown(cx, "omp-tool-expanded"));
+}
+
+#[gpui::test]
+fn single_file_multi_edit_renders_as_compact_collapsible_header(cx: &mut TestAppContext) {
+    let mut model = SessionModel::new();
+    let mut blocks = Vec::new();
+    for i in 1..=4usize {
+        let id = format!("e-{i}");
+        model.tools.insert(
+            id.clone(),
+            ToolRun {
+                id: id.clone(),
+                name: "edit".into(),
+                args: json!({"path": "crates/xctx-omp-view/src/view.rs"}),
+                state: ToolState::Done,
+                output: "ok".into(),
+                details: json!({"diff": format!("-{i}|a\n+{i}|b\n")}),
+            },
+        );
+        blocks.push(Block::ToolCall(id));
+    }
+    model.entries.push(Entry::Assistant(AssistantEntry {
+        message_id: "m1".into(),
+        blocks,
+        streaming: false,
+        ..AssistantEntry::default()
+    }));
+
+    let (_host, cx) = host(cx, model);
+    // 4 consecutive edits to one file collapse to one direct header row with no nested file row.
+    assert!(shown(cx, "omp-edit-group"));
+    assert!(shown(cx, "omp-edit-group-header"));
+    assert!(!shown(cx, "omp-edit-file-0"));
+    assert!(!shown(cx, "omp-edit-hunk-e-1"));
+
+    // Clicking the header reveals the hunks; clicking a hunk reveals its diff.
+    click(cx, "omp-edit-group-header");
+    assert!(shown(cx, "omp-edit-hunk-e-1"));
+    assert!(shown(cx, "omp-edit-hunk-e-4"));
+    assert!(!shown(cx, "omp-tool-expanded"));
+
+    click(cx, "omp-edit-hunk-e-1");
+    assert!(shown(cx, "omp-tool-expanded"));
+    click(cx, "omp-edit-group-header");
+    assert!(!shown(cx, "omp-edit-hunk-e-1"));
+    assert!(!shown(cx, "omp-tool-expanded"));
+}

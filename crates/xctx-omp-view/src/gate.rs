@@ -286,8 +286,8 @@ impl OmpView {
                 .px(Theme::SPACE_3)
                 .py(Theme::SPACE_2)
                 .border_t_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.raised)
+                .border_color(theme.border_subtle.alpha(0.7))
+                .bg(theme.glass(theme.raised, 0.62))
                 .child(body)
                 .children(timeout.map(|t| text_line(t, theme.text_subtle, false)))
                 .child(

@@ -294,25 +294,36 @@ impl Theme {
 
     /// This theme for a translucent, blurred window: the window chrome and the panes let the blurred desktop
     /// through (chrome more than panes, so the Roster reads as a sidebar), while raised controls, overlays and
-    /// text stay opaque so everything stays legible. The terminal takes its background from `surface`, so it
-    /// turns translucent with the panes.
+    /// text stay legible. The terminal and omp views take their background from the pane's single `surface`
+    /// layer, so they turn translucent with the panes.
     pub fn translucent(self) -> Self {
         Self {
             chrome: self.chrome.alpha(Self::TRANSLUCENT_CHROME_ALPHA),
             surface: self.surface.alpha(Self::TRANSLUCENT_SURFACE_ALPHA),
-            border_subtle: self.border_subtle.alpha(0.7),
+            border_subtle: self.border_subtle.alpha(0.55),
             ..self
         }
     }
 
     /// Opacity of `chrome` in a [`Theme::translucent`] theme.
     pub const TRANSLUCENT_CHROME_ALPHA: f32 = 0.62;
-    /// Opacity of `surface` in a [`Theme::translucent`] theme.
-    pub const TRANSLUCENT_SURFACE_ALPHA: f32 = 0.74;
+    /// Opacity of `surface` in a [`Theme::translucent`] theme. Layered once over `chrome`, this lands near 80%
+    /// effective opacity so the blurred desktop shows cleanly through panes while text stays legible.
+    pub const TRANSLUCENT_SURFACE_ALPHA: f32 = 0.46;
 
     /// Whether this theme draws its chrome translucent (see [`Theme::translucent`]).
     pub fn is_translucent(&self) -> bool {
         self.chrome.a < 1.0
+    }
+
+    /// Soften `color` to `translucent_alpha` when the window is translucent, leaving it untouched when opaque.
+    /// Pass `0.0` for inner layers that should inherit their parent pane's single translucent backdrop.
+    pub fn glass(&self, color: Hsla, translucent_alpha: f32) -> Hsla {
+        if self.is_translucent() {
+            color.alpha(translucent_alpha)
+        } else {
+            color
+        }
     }
 }
 
@@ -427,5 +438,18 @@ mod tests {
         let theme = Theme::dark();
         assert_eq!(theme.outline(true), theme.accent);
         assert_eq!(theme.outline(false), theme.border);
+    }
+
+    #[test]
+    fn glass_softens_only_when_translucent() {
+        let opaque = Theme::dark();
+        assert!(!opaque.is_translucent());
+        assert_eq!(opaque.glass(opaque.raised, 0.5), opaque.raised);
+        assert_eq!(opaque.glass(opaque.surface, 0.0), opaque.surface);
+
+        let glass = Theme::dark().translucent();
+        assert!(glass.is_translucent());
+        assert_eq!(glass.glass(glass.raised, 0.5).a, 0.5);
+        assert_eq!(glass.glass(glass.surface, 0.0).a, 0.0);
     }
 }

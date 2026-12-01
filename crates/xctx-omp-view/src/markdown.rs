@@ -516,9 +516,9 @@ pub fn code_block_selectable_lang(
         .px(Theme::SPACE_3)
         .py(Theme::SPACE_2)
         .rounded(Theme::RADIUS_MD)
-        .bg(theme.chrome)
+        .bg(theme.glass(theme.chrome, 0.48))
         .border_1()
-        .border_color(theme.border_subtle)
+        .border_color(theme.border_subtle.alpha(0.65))
         .font_family("Menlo")
         .text_size(Theme::TEXT_SM)
         .line_height(px(19.0))
@@ -609,8 +609,12 @@ fn code_block_with_copy_selectable(
         .h(px(28.0))
         .px(Theme::SPACE_3)
         .border_b_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.raised.alpha(0.65))
+        .border_color(theme.border_subtle.alpha(0.55))
+        .bg(if theme.is_translucent() {
+            theme.raised.alpha(0.42)
+        } else {
+            theme.raised.alpha(0.65)
+        })
         .child(
             div()
                 .flex_1()
@@ -691,9 +695,9 @@ fn code_block_with_copy_selectable(
         .flex_col()
         .w_full()
         .rounded(px(8.0))
-        .bg(theme.chrome)
+        .bg(theme.glass(theme.chrome, 0.48))
         .border_1()
-        .border_color(theme.border_subtle)
+        .border_color(theme.border_subtle.alpha(0.65))
         .overflow_hidden()
         .child(header)
         .child(body)
@@ -818,7 +822,11 @@ fn render_block(
                     .pr(Theme::SPACE_3)
                     .py(px(6.0))
                     .rounded_r(Theme::RADIUS_SM)
-                    .bg(theme.raised.alpha(0.35))
+                    .bg(if theme.is_translucent() {
+                        theme.raised.alpha(0.24)
+                    } else {
+                        theme.raised.alpha(0.35)
+                    })
                     .border_l_2()
                     .border_color(theme.accent.alpha(0.6))
                     .text_color(theme.text_muted)
@@ -925,15 +933,25 @@ fn render_block(
                         .flex()
                         .w_full()
                         .when(i == 0, |r| {
-                            r.bg(theme.raised.alpha(0.75))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .border_b_1()
-                                .border_color(theme.border)
+                            r.bg(if theme.is_translucent() {
+                                theme.raised.alpha(0.48)
+                            } else {
+                                theme.raised.alpha(0.75)
+                            })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .border_b_1()
+                            .border_color(theme.border)
                         })
                         .when(i > 0 && i + 1 < row_count, |r| {
                             r.border_b_1().border_color(theme.border_subtle.alpha(0.45))
                         })
-                        .when(i > 0 && i % 2 == 0, |r| r.bg(theme.raised.alpha(0.28)))
+                        .when(i > 0 && i % 2 == 0, |r| {
+                            r.bg(if theme.is_translucent() {
+                                theme.raised.alpha(0.18)
+                            } else {
+                                theme.raised.alpha(0.28)
+                            })
+                        })
                         .children(cells)
                         .into_any_element()
                 })
