@@ -16,6 +16,7 @@ use crate::config::TerminalConfig;
 use crate::emulator::{Emulator, SelectionMode, Side, TerminalEvent};
 use crate::error::TermError;
 use crate::pty;
+use crate::size::TermSize;
 use crate::snapshot::{GridSnapshot, TerminalModes, ViewportPoint};
 
 /// Poller key of the PTY master.
@@ -56,6 +57,24 @@ struct Shared {
 impl Shared {
     fn process(&self) -> MutexGuard<'_, ProcessState> {
         self.process.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until the program has exited or `deadline` passes, and returns the process state
+    /// still locked: while it is held and `exited` is false, the pid has not been reaped.
+    fn wait_for_exit_until(&self, deadline: Instant) -> MutexGuard<'_, ProcessState> {
+        let mut process = self.process();
+        while !process.exited {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            process = self
+                .process_exited
+                .wait_timeout(process, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        process
     }
 
     fn emit(&self, event: TerminalEvent) {
@@ -172,20 +191,12 @@ impl TerminalSession {
         writer.send(bytes.to_vec()).map_err(|_| TermError::Closed)
     }
 
-    /// Resizes the grid and tells the program (SIGWINCH). Columns below 2 and rows below 1 are
-    /// raised to those minimums; cell sizes are in pixels.
-    pub fn resize(
-        &self,
-        cols: u16,
-        rows: u16,
-        cell_width: u16,
-        cell_height: u16,
-    ) -> Result<(), TermError> {
-        let (cols, rows) = (cols.max(2), rows.max(1));
+    /// Resizes the grid and tells the program (SIGWINCH). The grid is resized even when
+    /// telling the program fails.
+    pub fn resize(&self, size: TermSize) -> Result<(), TermError> {
         let mut emulator = self.shared.emulator.lock();
-        emulator.resize(cols, rows, cell_width, cell_height);
-        pty::set_window_size(&self.master, cols, rows, cell_width, cell_height)
-            .map_err(TermError::Resize)
+        emulator.resize(size);
+        pty::set_window_size(&self.master, size).map_err(TermError::Resize)
     }
 
     /// Whether the program is still running.
@@ -206,21 +217,9 @@ impl TerminalSession {
 
     /// Blocks up to `timeout` for the program to exit. Returns whether it has.
     pub fn wait_for_exit(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut process = self.shared.process();
-        while !process.exited {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            process = self
-                .shared
-                .process_exited
-                .wait_timeout(process, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        true
+        self.shared
+            .wait_for_exit_until(Instant::now() + timeout)
+            .exited
     }
 
     /// Ends the program and blocks until it has gone, for at most `timeout` plus one second.
@@ -241,8 +240,7 @@ impl TerminalSession {
     pub fn shutdown_and_wait(&self, timeout: Duration) -> bool {
         self.shared.discard_output.store(true, Ordering::Release);
 
-        let foreground = pty::foreground_group(&self.master)
-            .filter(|&group| libc::pid_t::try_from(self.shared.pid).ok() != Some(group));
+        let foreground = self.foreground_job();
         for signal in [libc::SIGHUP, libc::SIGCONT] {
             self.signal_program(foreground, signal);
         }
@@ -341,6 +339,32 @@ impl TerminalSession {
         self.shared.emulator.lock().link_at(point)
     }
 
+    /// The name of the program running in the foreground of the terminal (such as `omp` started from the shell),
+    /// when it is not the program the session started; `None` when the session's own program is in front (the
+    /// shell at its prompt) or it cannot be told.
+    pub fn foreground_program(&self) -> Option<String> {
+        let group = self.foreground_job()?;
+        pty::process_name(group)
+    }
+
+    /// Sends `signal` (such as `libc::SIGTERM`) to the job running in the foreground of the terminal, when it is
+    /// not the program the session started. Returns whether there was such a job.
+    pub fn signal_foreground(&self, signal: i32) -> bool {
+        match self.foreground_job() {
+            Some(group) => {
+                pty::signal_process_group(group, signal);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The foreground process group, unless it is the session's own program.
+    fn foreground_job(&self) -> Option<libc::pid_t> {
+        pty::foreground_group(&self.master)
+            .filter(|&group| libc::pid_t::try_from(self.shared.pid).ok() != Some(group))
+    }
+
     /// The live current working directory of the terminal's foreground process (or shell), if known.
     pub fn working_directory(&self) -> Option<std::path::PathBuf> {
         pty::working_directory(&self.master, self.shared.pid)
@@ -372,6 +396,11 @@ impl TerminalSession {
     /// Removes the selection.
     pub fn clear_selection(&self) {
         self.shared.emulator.lock().clear_selection();
+    }
+
+    /// Whether anything is selected; see [`Emulator::has_selection`]. Builds no text.
+    pub fn has_selection(&self) -> bool {
+        self.shared.emulator.lock().has_selection()
     }
 
     /// The selected text; see [`Emulator::selected_text`].
@@ -412,20 +441,10 @@ impl Drop for TerminalSession {
 
 /// Waits for the program to exit after SIGHUP, and kills its process group if it does not.
 fn kill_after_grace(shared: &Shared) {
-    let deadline = Instant::now() + KILL_GRACE;
-    let mut process = shared.process();
-    while !process.exited {
-        let now = Instant::now();
-        if now >= deadline {
-            // Holding the lock guarantees the waiter has not reaped the pid yet.
-            pty::signal_group(shared.pid, libc::SIGKILL);
-            return;
-        }
-        process = shared
-            .process_exited
-            .wait_timeout(process, deadline - now)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
+    let process = shared.wait_for_exit_until(Instant::now() + KILL_GRACE);
+    if !process.exited {
+        // Holding the lock guarantees the waiter has not reaped the pid yet.
+        pty::signal_group(shared.pid, libc::SIGKILL);
     }
 }
 

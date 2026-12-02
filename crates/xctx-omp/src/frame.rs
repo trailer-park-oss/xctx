@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+use crate::command::CommandKind;
+
 /// The `ready` frame: what the transport supports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
@@ -31,6 +33,13 @@ pub struct Response {
     pub error: Option<String>,
     /// A machine-readable failure code, such as `session_busy`.
     pub code: Option<String>,
+}
+
+impl Response {
+    /// The command it answers, as a [`CommandKind`] (what [`Response::command`] spells).
+    pub fn kind(&self) -> CommandKind {
+        CommandKind::parse(&self.command)
+    }
 }
 
 /// How a `prompt` ended.
@@ -191,6 +200,15 @@ pub struct Approval {
     pub detail: String,
     /// The offered answers: approve once, approve for the session, deny.
     pub options: Vec<String>,
+}
+
+impl Approval {
+    /// Whether `option` is a refusal (it starts with "deny" or "reject", in any case). Anything not recognisably a
+    /// refusal counts as an approval.
+    pub fn is_deny(option: &str) -> bool {
+        let lower = option.trim().to_ascii_lowercase();
+        lower.starts_with("deny") || lower.starts_with("reject")
+    }
 }
 
 /// One frame from omp.
@@ -357,6 +375,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn deny_and_reject_options_are_refusals_and_the_rest_approve() {
+        for deny in ["Deny", "  deny once", "Reject", "REJECT all"] {
+            assert!(Approval::is_deny(deny), "{deny}");
+        }
+        for allow in ["Approve", "Allow for this session", "Yes", ""] {
+            assert!(!Approval::is_deny(allow), "{allow}");
+        }
+    }
 
     #[test]
     fn a_frame_without_a_type_is_unknown_and_an_unrecognised_type_is_an_event() {

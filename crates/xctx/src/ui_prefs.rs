@@ -1,10 +1,11 @@
-//! The window's look-and-feel choices that outlive a run: whether the window is translucent and whether the
-//! Roster is collapsed. Kept in `ui.json` in the data directory, apart from the spaces store, so a bad or missing
-//! file only costs the defaults.
+//! The window's choices that outlive a run: whether the window is translucent, and where omp typed at a shell's
+//! prompt runs. Kept in `ui.json` in the data directory, so a bad or missing file only costs the defaults.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::omp_choice::TypedOmp;
 
 /// The file the preferences live in, inside the data directory.
 const UI_PREFS_FILE: &str = "ui.json";
@@ -15,18 +16,15 @@ const UI_PREFS_FILE: &str = "ui.json";
 pub(crate) struct UiPrefs {
     /// The window lets the blurred desktop show through its chrome and panes.
     pub(crate) translucent: bool,
-    /// The Roster is shown as a narrow rail of icons.
-    pub(crate) roster_collapsed: bool,
-    /// The Inspector is shown beside the space's panes.
-    pub(crate) inspector_open: bool,
+    /// Where omp typed at a shell's prompt runs; `None` until the user chose (xctx asks).
+    pub(crate) typed_omp: Option<TypedOmp>,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
             translucent: true,
-            roster_collapsed: false,
-            inspector_open: false,
+            typed_omp: None,
         }
     }
 }
@@ -68,23 +66,15 @@ mod tests {
         assert_eq!(UiPrefs::load(Some(dir.path())), UiPrefs::default());
         let prefs = UiPrefs {
             translucent: false,
-            roster_collapsed: true,
-            inspector_open: true,
+            typed_omp: Some(TypedOmp::Native),
         };
         prefs.save(&prefs_path(dir.path())).unwrap();
         assert_eq!(UiPrefs::load(Some(dir.path())), prefs);
 
         std::fs::write(prefs_path(dir.path()), b"{ not json").unwrap();
         assert_eq!(UiPrefs::load(Some(dir.path())), UiPrefs::default());
-        // A file from an older build without some keys keeps the defaults for them.
+        // A file from an older build with other keys keeps the defaults for the ones it lacks.
         std::fs::write(prefs_path(dir.path()), br#"{"roster_collapsed":true}"#).unwrap();
-        assert_eq!(
-            UiPrefs::load(Some(dir.path())),
-            UiPrefs {
-                translucent: true,
-                roster_collapsed: true,
-                inspector_open: false,
-            }
-        );
+        assert_eq!(UiPrefs::load(Some(dir.path())), UiPrefs::default());
     }
 }

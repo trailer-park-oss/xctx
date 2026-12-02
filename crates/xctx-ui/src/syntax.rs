@@ -131,67 +131,6 @@ pub fn highlight_code(
     out
 }
 
-/// Highlight `lines` sequentially with persistent parser state across line breaks (so multi-line
-/// comments and strings stay highlighted), returning one highlight vector per line with byte
-/// offsets local to each line (without any synthetic newline).
-pub fn highlight_lines<S: AsRef<str>>(
-    language: &str,
-    lines: &[S],
-    theme: &Theme,
-) -> Vec<Vec<(Range<usize>, HighlightStyle)>> {
-    let total_bytes: usize = lines.iter().map(|s| s.as_ref().len()).sum();
-    if lines.is_empty() || total_bytes > MAX_HIGHLIGHT_BYTES {
-        return vec![Vec::new(); lines.len()];
-    }
-    let Some(syntax) = find_syntax(language) else {
-        return vec![Vec::new(); lines.len()];
-    };
-    let hl_theme = highlight_theme_for(theme);
-    let syntaxes = &*SYNTAXES;
-    let mut parser = ParseState::new(syntax);
-    let mut scopes = ScopeStack::new();
-    let mut scope_cache = HashMap::<Scope, Option<&'static str>>::new();
-    let mut per_line = Vec::with_capacity(lines.len());
-    let mut buf = String::new();
-
-    for line in lines {
-        let line = line.as_ref();
-        let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-        buf.clear();
-        buf.push_str(line);
-        buf.push('\n');
-        let line_len = line.len();
-        if let Ok(ops) = parser.parse_line(&buf, syntaxes) {
-            let mut cursor = 0usize;
-            for (index, op) in ops {
-                let clamped = index.min(line_len);
-                if clamped > cursor {
-                    push_span(
-                        cursor..clamped,
-                        &scopes,
-                        &mut scope_cache,
-                        &hl_theme,
-                        &mut out,
-                    );
-                }
-                let _ = scopes.apply(&op);
-                cursor = clamped;
-            }
-            if cursor < line_len {
-                push_span(
-                    cursor..line_len,
-                    &scopes,
-                    &mut scope_cache,
-                    &hl_theme,
-                    &mut out,
-                );
-            }
-        }
-        per_line.push(out);
-    }
-    per_line
-}
-
 fn highlight_theme_for(theme: &Theme) -> std::sync::Arc<HighlightTheme> {
     if is_dark_theme(theme) {
         HighlightTheme::default_dark()
@@ -407,26 +346,6 @@ mod tests {
         assert!(!ts_spans.is_empty());
         assert!(highlight_code("plain", "hello world", &dark).is_empty());
         assert!(highlight_code("", "hello world", &dark).is_empty());
-    }
-
-    #[test]
-    fn highlight_lines_preserves_multiline_block_comments() {
-        let lines = vec![
-            "/* start".to_owned(),
-            "   middle".to_owned(),
-            "   end */".to_owned(),
-            "let x = 42;".to_owned(),
-        ];
-        let per_line = highlight_lines("rs", &lines, &Theme::dark());
-        assert_eq!(per_line.len(), 4);
-        assert!(
-            !per_line[1].is_empty(),
-            "middle of block comment should be highlighted"
-        );
-        assert!(
-            !per_line[3].is_empty(),
-            "code after block comment should be highlighted"
-        );
     }
 
     #[test]

@@ -19,8 +19,8 @@ use xctx_term::input::{
 };
 use xctx_term::{
     CellFlags, CursorShape, GridSnapshot, LinkSpan, MouseReporting, SelectionMode, Side, TermError,
-    TerminalConfig, TerminalEvent, TerminalLink, TerminalLinkKind, TerminalModes, TerminalSession,
-    ViewportPoint,
+    TermSize, TerminalConfig, TerminalEvent, TerminalLink, TerminalLinkKind, TerminalModes,
+    TerminalSession, ViewportPoint,
 };
 
 use crate::grid::{
@@ -88,7 +88,12 @@ pub struct TerminalView {
     /// Bounds of the grid in the last frame.
     bounds: Option<Bounds<Pixels>>,
     /// The size last sent to the session.
-    grid_size: (u16, u16),
+    grid_size: TermSize,
+    /// The snapshot drawn last, reused until the session's generation or the grid size
+    /// changes (see [`snapshot_is_current`]). Every change to what the snapshot holds (output,
+    /// resize, scrolling, selection) bumps the session's generation; theme, font, focus and
+    /// hover are applied when the frame is laid out, so they need no new snapshot.
+    snapshot: Option<GridSnapshot>,
     /// Whether a left-button selection drag is in progress. The selection starts on mouse-down,
     /// so it stays anchored to the text under the pointer while output scrolls the screen.
     selection_dragging: bool,
@@ -130,9 +135,8 @@ impl TerminalView {
         theme.apply_to_config(&mut config);
         let metrics = cell_metrics(&font, window);
         let (cell_width, cell_height) = metrics.cell_size_pixels();
-        config.cell_width = cell_width;
-        config.cell_height = cell_height;
-        let grid_size = (config.cols.max(2), config.rows.max(1));
+        config.size = config.size.with_cell_size(cell_width, cell_height);
+        let grid_size = config.size;
 
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         let wakeup_pending = Arc::new(AtomicBool::new(false));
@@ -176,7 +180,7 @@ impl TerminalView {
         wakeup_pending: Arc<AtomicBool>,
         font: TerminalFont,
         theme: TerminalTheme,
-        grid_size: (u16, u16),
+        grid_size: TermSize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -216,6 +220,7 @@ impl TerminalView {
             metrics: None,
             bounds: None,
             grid_size,
+            snapshot: None,
             selection_dragging: false,
             reported_press: None,
             last_hover_point: None,
@@ -506,12 +511,11 @@ impl TerminalView {
     fn point_for(&self, position: Point<Pixels>) -> Option<(ViewportPoint, Side)> {
         let bounds = self.bounds?;
         let metrics = self.metrics?;
-        let (cols, rows) = self.grid_size;
         Some(metrics.point_for_position(
             position,
             bounds.origin,
-            usize::from(cols),
-            usize::from(rows),
+            usize::from(self.grid_size.cols()),
+            usize::from(self.grid_size.rows()),
         ))
     }
 
@@ -569,7 +573,7 @@ impl TerminalView {
         };
         match mode {
             Some(mode) => self.session.start_selection(mode, point, side),
-            None if event.modifiers.shift && self.session.selected_text().is_some() => {
+            None if event.modifiers.shift && self.session.has_selection() => {
                 self.session.update_selection(point, side);
             }
             // Empty until the pointer moves; cleared on release if it never does.
@@ -650,7 +654,7 @@ impl TerminalView {
         if event.button == gpui::MouseButton::Left && self.selection_dragging {
             self.selection_dragging = false;
             // A click without a drag leaves no selection behind.
-            if self.session.selected_text().is_none() {
+            if !self.session.has_selection() {
                 self.session.clear_selection();
                 cx.notify();
             }
@@ -734,17 +738,16 @@ impl TerminalView {
     ) -> PreparedFrame {
         self.bounds = Some(bounds);
         self.metrics = Some(metrics);
-        let grid_size = metrics.grid_size(bounds.size.width, bounds.size.height);
+        let grid_size = metrics.term_size(bounds.size.width, bounds.size.height);
         if grid_size != self.grid_size {
-            let (cell_width, cell_height) = metrics.cell_size_pixels();
             // Fails only if the PTY has gone away; the grid is resized regardless.
-            let _ = self
-                .session
-                .resize(grid_size.0, grid_size.1, cell_width, cell_height);
+            let _ = self.session.resize(grid_size);
             self.grid_size = grid_size;
+            self.refresh_snapshot();
         }
 
-        let snapshot = self.session.snapshot();
+        let session = &self.session;
+        let snapshot = self.snapshot.get_or_insert_with(|| session.snapshot());
         let hovered_spans = self
             .hovered_link
             .as_ref()
@@ -757,8 +760,27 @@ impl TerminalView {
             theme: &self.theme,
             hovered_spans,
         };
-        frame.prepare(&snapshot, focused, window)
+        frame.prepare(snapshot, focused, window)
     }
+
+    /// Takes a new snapshot if the cached one is out of date. One lock when it is current.
+    fn refresh_snapshot(&mut self) {
+        let generation = self.session.generation();
+        if !snapshot_is_current(self.snapshot.as_ref(), generation, self.grid_size) {
+            self.snapshot = Some(self.session.snapshot());
+        }
+    }
+}
+
+/// Whether `cached` still shows the session: it was taken at `generation` and has the grid
+/// size of `size`. A snapshot taken before a resize that the emulator has not applied yet is
+/// treated as stale too.
+fn snapshot_is_current(cached: Option<&GridSnapshot>, generation: u64, size: TermSize) -> bool {
+    cached.is_some_and(|snapshot| {
+        snapshot.generation == generation
+            && snapshot.cols == usize::from(size.cols())
+            && snapshot.rows == usize::from(size.rows())
+    })
 }
 
 /// Whether mouse events go to the program: it asked for them and Shift is not held.
@@ -1129,7 +1151,13 @@ impl Render for TerminalView {
 
         let highlight = self.theme.drop_highlight;
         let pointer_link = self.hovered_link.is_some();
-        let scrolled_up = self.session.display_offset() > 0;
+        // Refreshed here rather than only in prepaint, so the "Bottom" pill below agrees with
+        // the frame drawn. Prepaint takes another only if the grid is resized.
+        self.refresh_snapshot();
+        let scrolled_up = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.display_offset > 0);
         let pill_bg = Rgba {
             a: 0.92,
             ..self.theme.background
@@ -1274,6 +1302,51 @@ mod tests {
     #[test]
     fn unicode_is_quoted() {
         assert_eq!(quote(&["/tmp/café", "/a"]), "'/tmp/café' /a ");
+    }
+
+    #[test]
+    fn snapshot_is_refreshed_on_new_generation_or_size() {
+        let mut emulator = xctx_term::Emulator::new(&TerminalConfig::new("/bin/sh").size(20, 4));
+        let size = TermSize::new(20, 4, 8, 16);
+        let snapshot = emulator.snapshot();
+        assert!(!snapshot_is_current(None, snapshot.generation, size));
+        assert!(snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size
+        ));
+        // A new cell size alone draws the same grid.
+        assert!(snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size.with_cell_size(9, 18)
+        ));
+        assert!(!snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size.with_grid(30, 4)
+        ));
+
+        emulator.advance(b"hi");
+        assert!(!snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size
+        ));
+        let snapshot = emulator.snapshot();
+        emulator.start_selection(SelectionMode::Cell, ViewportPoint::new(0, 0), Side::Left);
+        assert!(!snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size
+        ));
+        let snapshot = emulator.snapshot();
+        emulator.resize(size.with_grid(30, 6));
+        assert!(!snapshot_is_current(
+            Some(&snapshot),
+            emulator.generation(),
+            size.with_grid(30, 6)
+        ));
     }
 
     #[test]

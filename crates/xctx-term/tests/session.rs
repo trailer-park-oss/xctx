@@ -3,7 +3,10 @@
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use xctx_term::{Color, Rgb, TermError, TerminalConfig, TerminalEvent, TerminalSession};
+use xctx_term::{
+    Color, Rgb, SelectionMode, Side, TermError, TermSize, TerminalConfig, TerminalEvent,
+    TerminalSession, ViewportPoint,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -120,11 +123,31 @@ fn wakeup_events_arrive_for_output() {
 #[test]
 fn resize_updates_grid_and_program_window_size() {
     let (session, _events) = spawn(sh("read x; stty size"));
-    session.resize(100, 30, 9, 18).expect("resize");
+    session
+        .resize(TermSize::new(100, 30, 9, 18))
+        .expect("resize");
     let snapshot = session.snapshot();
     assert_eq!((snapshot.cols, snapshot.rows), (100, 30));
     session.write(b"\r").expect("write");
     wait_for_text(&session, |text| text.contains("30 100"));
+}
+
+#[test]
+fn has_selection_and_generation_follow_selection_changes() {
+    let (session, _events) = spawn(sh("echo hello; read x"));
+    wait_for_text(&session, |text| text.contains("hello"));
+    assert!(!session.has_selection());
+    let generation = session.generation();
+    session.start_selection(SelectionMode::Cell, ViewportPoint::new(0, 0), Side::Left);
+    assert!(!session.has_selection());
+    session.update_selection(ViewportPoint::new(0, 4), Side::Right);
+    assert!(session.has_selection());
+    assert_eq!(session.selected_text().as_deref(), Some("hello"));
+    assert!(session.generation() > generation);
+    let generation = session.generation();
+    session.clear_selection();
+    assert!(!session.has_selection());
+    assert!(session.generation() > generation);
 }
 
 #[test]

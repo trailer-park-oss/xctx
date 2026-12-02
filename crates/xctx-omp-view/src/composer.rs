@@ -1,8 +1,7 @@
-//! The composer: a multi-line [`PromptInput`] with omp's mode prefixes and their borders, the slash and `@file`
-//! menus, image attachments (paste and drop), the queue chips, and the send buttons (send while idle; steer or
+//! The composer: a multi-line [`PromptInput`] with omp's mode prefixes and their borders, the slash menu, image
+//! attachments (paste and drop), the queue chips, and the send buttons (send while idle; steer or
 //! follow up while the agent runs).
 
-use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,27 +16,14 @@ use xctx_ui::{
     Badge, Button, ButtonSize, ButtonVariant, IconName, PromptEvent, PromptInput, Theme, Tone,
 };
 
-use crate::draft::{
-    self, DraftMode, Unsendable, WhileRunning, complete_file, file_query, intent_for, slash_query,
-};
+use crate::draft::{self, DraftMode, Unsendable, WhileRunning, intent_for, slash_query};
 use crate::intent::OmpIntent;
-
-/// Looks up files for `@file` completion: given what follows the `@`, the matching paths (relative to the
-/// agent's worktree), best first. RPC has no completion, so the host answers from its own file index.
-pub type FileCompleter = Rc<dyn Fn(&str) -> Vec<SharedString>>;
-
-/// Esc reached the composer with nothing left for it to do (no menu, no turn, no draft): the host's own layered
-/// Esc takes over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PaneEscape;
 
 /// What the composer hands its owner.
 #[derive(Debug)]
 pub enum ComposerOutput {
     /// Something for omp.
     Intent(OmpIntent),
-    /// Esc with nothing left to do here.
-    Escape(PaneEscape),
 }
 
 /// Where a [`Composer`] sends what the user did. The intent is moved, so attached images are never copied.
@@ -95,7 +81,6 @@ fn accepts(format: ImageFormat) -> bool {
 
 enum Menu {
     Slash(Vec<(SharedString, SharedString)>),
-    File(Range<usize>),
 }
 
 /// The composer entity. Create with `cx.new(|cx| Composer::new(sink, cx))`; what the user does goes to `sink`.
@@ -105,9 +90,6 @@ pub struct Composer {
     session: Arc<SessionModel>,
     images: Vec<Image>,
     previews: Vec<Arc<gpui::Image>>,
-    files: Option<FileCompleter>,
-    file_query: Option<String>,
-    file_matches: Vec<SharedString>,
     menu_index: usize,
     menu_dismissed: bool,
     note: Option<SharedString>,
@@ -135,7 +117,6 @@ impl Composer {
                 .multiline(true)
                 .borderless(true)
                 .compact(true)
-                .dictation(|text| DraftMode::of(text) == DraftMode::Prompt)
         });
         let events = cx.subscribe(
             &input,
@@ -152,9 +133,6 @@ impl Composer {
             session: Arc::new(SessionModel::new()),
             images: Vec::new(),
             previews: Vec::new(),
-            files: None,
-            file_query: None,
-            file_matches: Vec::new(),
             menu_index: 0,
             menu_dismissed: false,
             note: None,
@@ -165,11 +143,6 @@ impl Composer {
             history_draft: String::new(),
             _subscriptions: [events, edits],
         }
-    }
-
-    /// Answer `@file` completion with `completer`.
-    pub fn set_file_completer(&mut self, completer: FileCompleter) {
-        self.files = Some(completer);
     }
 
     /// Show `session`'s turn state, queue and commands. Text omp asks for (`set_editor_text`) replaces the
@@ -305,18 +278,6 @@ impl Composer {
             self.menu_dismissed = false;
             self.note = None;
         }
-        let query = file_query(text, input.buffer().cursor()).map(|(_, q)| q);
-        if query != self.file_query.as_deref() {
-            self.file_query = query.map(str::to_owned);
-            self.file_matches = match (&self.files, query) {
-                (Some(files), Some(q)) => {
-                    let mut found = files(q);
-                    found.truncate(draft::MENU_LIMIT);
-                    found
-                }
-                _ => Vec::new(),
-            };
-        }
         cx.notify();
     }
 
@@ -332,8 +293,6 @@ impl Composer {
             self.previews.clear();
             self.note = None;
             cx.notify();
-        } else {
-            (self.sink)(ComposerOutput::Escape(PaneEscape), cx);
         }
     }
 
@@ -356,14 +315,12 @@ impl Composer {
                     .collect();
             return (!rows.is_empty()).then_some(Menu::Slash(rows));
         }
-        let (range, _) = file_query(text, input.buffer().cursor())?;
-        (!self.file_matches.is_empty()).then_some(Menu::File(range))
+        None
     }
 
-    fn menu_len(menu: &Menu, file_matches: usize) -> usize {
+    fn menu_len(menu: &Menu) -> usize {
         match menu {
             Menu::Slash(rows) => rows.len(),
-            Menu::File(_) => file_matches,
         }
     }
 
@@ -376,25 +333,13 @@ impl Composer {
                 Some((name, _)) => format!("/{name} "),
                 None => return,
             },
-            Menu::File(range) => match self.file_matches.get(index) {
-                Some(path) => complete_file(self.text(cx), range, path),
-                None => return,
-            },
         };
         self.set_text(&text, cx);
         self.menu_index = 0;
     }
 
-    /// The draft's input, for observers that redraw when the text changes.
-    pub(crate) fn input(&self) -> &Entity<PromptInput> {
-        &self.input
-    }
-
     /// Whether Send would send the draft: it is not blank (text or images), and omp takes its mode here.
     pub(crate) fn can_send(&self, cx: &App) -> bool {
-        if self.input.read(cx).is_dictating() {
-            return false;
-        }
         let text = self.text(cx);
         let blank = text.trim().is_empty() && self.images.is_empty();
         let python = matches!(DraftMode::of(text), DraftMode::Python { .. });
@@ -403,9 +348,6 @@ impl Composer {
 
     /// Send the draft as `queue` says while the agent runs (Steer or Follow up), or as a new prompt when idle.
     pub(crate) fn submit(&mut self, queue: WhileRunning, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_dictating() {
-            return;
-        }
         if self.current_menu(cx).is_some() {
             self.accept(self.menu_index, cx);
             return;
@@ -447,7 +389,7 @@ impl Composer {
             return;
         }
         if let Some(menu) = self.current_menu(cx) {
-            let len = Self::menu_len(&menu, self.file_matches.len());
+            let len = Self::menu_len(&menu);
             match keystroke.key.as_str() {
                 "down" if len > 0 => self.menu_index = (self.menu_index + 1) % len,
                 "up" if len > 0 => self.menu_index = (self.menu_index + len - 1) % len,
@@ -547,13 +489,6 @@ impl Composer {
                             Some(description.clone()),
                         )
                     })
-                    .collect(),
-            ),
-            Menu::File(_) => (
-                "omp-file-menu",
-                self.file_matches
-                    .iter()
-                    .map(|p| (SharedString::from(format!("@{p}")), None))
                     .collect(),
             ),
         };

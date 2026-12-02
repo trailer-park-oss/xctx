@@ -1,30 +1,39 @@
 //! The transcript: a [`SessionModel`]'s entries flattened into rows and drawn in a virtualised GPUI list that
 //! follows the tail while the agent streams. Only rows whose content changed are re-measured on an update.
+//!
+//! [`Transcript`] is its own entity so the pane can draw it as a cached view: a spinner frame or a keystroke in
+//! the composer re-renders the pane around it, not its rows. Everything that changes what it draws (a new
+//! snapshot, a toggled card, the selection, the copy feedback, the search query) notifies the transcript entity.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, EntityId, FollowMode, FontWeight, ListAlignment, ListState, SharedString, div,
-    prelude::*, px,
+    AnyElement, App, Context, EntityId, FollowMode, FontWeight, ListAlignment, ListState,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
-use xctx_omp::{AssistantEntry, Block, Entry, Level, SessionModel};
+use xctx_omp::{AssistantEntry, Block, Entry, Level, SessionModel, StopReason};
+use xctx_ui::motion::{
+    AnimationExt as _, SPRING_BOUNCY, SpringAnimation, ambient_enabled, notify_on_activation,
+};
 use xctx_ui::{
     Badge, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, ScrollableElement as _,
     Theme, Tone,
 };
 
-use crate::changes::CopyCallback;
-use crate::markdown::{self, MdBlock};
+use crate::callbacks::CopyCallback;
+use crate::markdown::{self, HighlightCache, MdBlock};
 use crate::selectable::{SegmentId, SelectContext, find_matches, selectable_plain};
 use crate::tool_card::{self, OpenFileHandler};
+use crate::widgets::{CopyButton, hover_actions};
 
 /// Callback invoked when the user clicks Edit on a previous user message to load it into the composer.
 pub type EditPromptCallback = Rc<dyn Fn(String, &mut App)>;
 
-/// Optional interactive callbacks and selection state for [`Transcript::render_interactive`].
+/// Optional interactive callbacks and selection state the transcript draws with ([`Transcript::options_mut`]).
 #[derive(Clone, Default)]
 pub struct TranscriptOptions {
     /// Active "Copied" feedback key.
@@ -73,7 +82,7 @@ pub enum RowKey {
 
 fn shows_stop(a: &AssistantEntry) -> bool {
     !a.streaming
-        && (a.error.is_some() || matches!(a.stop_reason.as_deref(), Some("error" | "aborted")))
+        && (a.error.is_some() || a.stop_reason.as_ref().is_some_and(StopReason::is_failure))
 }
 
 fn is_edit_tool_block(model: &SessionModel, block: &Block) -> bool {
@@ -207,23 +216,27 @@ fn edit_group_ids(
     ids
 }
 
-/// Whether `key` draws the same thing in `old` as in `new`.
+/// Whether `key` draws the same thing in `old` as in `new`. An entry or tool call the reducer did not write keeps
+/// its shared pointer, so most rows are settled without comparing their contents.
 fn same(old: &SessionModel, new: &SessionModel, key: RowKey) -> bool {
     match key {
-        RowKey::User(i) | RowKey::Notice(i) => old.entries.get(i) == new.entries.get(i),
+        RowKey::User(i) | RowKey::Notice(i) => old.entries.same_at(i, &new.entries),
         RowKey::Stop(i) => {
+            if old.entries.ptr_eq_at(i, &new.entries) {
+                return true;
+            }
             let pick = |m: &SessionModel| {
                 assistant(m, i).map(|a| (a.stop_reason.clone(), a.error.clone()))
             };
             pick(old) == pick(new)
         }
         RowKey::Block { entry, block: b } => {
-            let (was, is) = (block(old, entry, b), block(new, entry, b));
-            if was != is {
+            let is = block(new, entry, b);
+            if !old.entries.ptr_eq_at(entry, &new.entries) && block(old, entry, b) != is {
                 return false;
             }
             match is {
-                Some(Block::ToolCall(id)) => old.tools.get(id) == new.tools.get(id),
+                Some(Block::ToolCall(id)) => old.tools.same(id, &new.tools),
                 _ => true,
             }
         }
@@ -235,10 +248,7 @@ fn same(old: &SessionModel, new: &SessionModel, key: RowKey) -> bool {
         } => {
             let old_ids = edit_group_ids(old, start_entry, start_block, end_entry, end_block);
             let new_ids = edit_group_ids(new, start_entry, start_block, end_entry, end_block);
-            old_ids == new_ids
-                && new_ids
-                    .iter()
-                    .all(|id| old.tools.get(*id) == new.tools.get(*id))
+            old_ids == new_ids && new_ids.iter().all(|id| old.tools.same(id, &new.tools))
         }
     }
 }
@@ -258,18 +268,32 @@ pub fn first_change(
         .unwrap_or(old_rows.len().min(new_rows.len()))
 }
 
-/// The transcript list and what it remembers between snapshots: the rows, their parsed markdown, and which tool
-/// cards and thinking blocks are open.
+/// What a row keeps between renders until its content changes: its parsed markdown and its code blocks'
+/// syntax highlighting.
+#[derive(Default)]
+struct RowCache {
+    markdown: OnceCell<Vec<MdBlock>>,
+    highlights: HighlightCache,
+}
+
+/// The transcript list and what it remembers between snapshots: the rows, their parsed markdown and highlighting,
+/// and which tool cards and thinking blocks are open.
+///
+/// As an entity it draws itself with its [`TranscriptOptions`]; whoever changes the options, the model, or the
+/// open cards from outside must notify it.
 pub struct Transcript {
     state: ListState,
     model: Arc<SessionModel>,
     rows: Rc<Vec<RowKey>>,
     scratch: Vec<RowKey>,
-    markdown: Rc<RefCell<HashMap<RowKey, Rc<Vec<MdBlock>>>>>,
+    cache: Rc<RefCell<HashMap<RowKey, Rc<RowCache>>>>,
     open_tools: Rc<RefCell<HashSet<String>>>,
     open_edit_groups: Rc<RefCell<HashMap<String, bool>>>,
     open_edit_files: Rc<RefCell<HashSet<String>>>,
     open_thinking: Rc<RefCell<HashSet<RowKey>>>,
+    fresh: Rc<RefCell<HashMap<RowKey, Instant>>>,
+    options: TranscriptOptions,
+    activation: Option<Subscription>,
 }
 
 impl Transcript {
@@ -282,12 +306,20 @@ impl Transcript {
             model: Arc::new(SessionModel::new()),
             rows: Rc::new(Vec::new()),
             scratch: Vec::new(),
-            markdown: Rc::default(),
+            cache: Rc::default(),
             open_tools: Rc::default(),
             open_edit_groups: Rc::default(),
             open_edit_files: Rc::default(),
             open_thinking: Rc::default(),
+            fresh: Rc::default(),
+            options: TranscriptOptions::default(),
+            activation: None,
         }
+    }
+
+    /// The callbacks, selection and feedback the rows draw with. Notify the transcript after changing them.
+    pub fn options_mut(&mut self) -> &mut TranscriptOptions {
+        &mut self.options
     }
 
     /// Show `model`: rows from the first changed one on are replaced and re-measured, the rest are kept.
@@ -297,9 +329,18 @@ impl Transcript {
         build_rows(&model, &mut next);
         let at = first_change(&self.model, &self.rows, &model, &next);
         let old_len = self.rows.len();
+        // The first rows a transcript ever receives are a loaded or resumed history, never live messages.
+        if old_len > 0 && is_live_append(old_len, next.len()) {
+            let now = Instant::now();
+            let mut fresh = self.fresh.borrow_mut();
+            fresh.retain(|_, at| now.duration_since(*at) < ENTER_WINDOW);
+            for &key in &next[old_len..] {
+                fresh.insert(key, now);
+            }
+        }
         if at < old_len || at < next.len() {
             self.state.splice(at..old_len, next.len() - at);
-            let mut cache = self.markdown.borrow_mut();
+            let mut cache = self.cache.borrow_mut();
             for key in &self.rows[at..] {
                 cache.remove(key);
             }
@@ -340,8 +381,8 @@ impl Transcript {
             let mut open = self.open_tools.borrow_mut();
             let mut open_files = self.open_edit_files.borrow_mut();
             for id in self.model.tools.keys() {
-                open.insert(id.clone());
-                open_files.insert(id.clone());
+                open.insert(id.to_owned());
+                open_files.insert(id.to_owned());
             }
             let mut open_groups = self.open_edit_groups.borrow_mut();
             for key in self.rows.iter() {
@@ -411,38 +452,23 @@ impl Transcript {
         last_assistant_reply(&self.model)
     }
 
-    /// The list element; `view` is notified when a card is opened or closed.
-    pub fn render(&self, view: EntityId) -> AnyElement {
-        self.render_interactive(view, TranscriptOptions::default())
+    /// Whether [`Transcript::format_markdown`] has anything to give, without building it.
+    pub fn has_markdown(&self) -> bool {
+        transcript_has_markdown(&self.model)
     }
 
-    /// The list element with one-click Copy buttons wired to `on_copy` and active `copied` feedback key.
-    pub fn render_with_copy(
-        &self,
-        view: EntityId,
-        copied: Option<String>,
-        on_copy: Option<CopyCallback>,
-    ) -> AnyElement {
-        self.render_interactive(
-            view,
-            TranscriptOptions {
-                copied,
-                on_copy,
-                ..TranscriptOptions::default()
-            },
-        )
-    }
-
-    /// The list element with full selection, search highlighting, copy, open-file, and edit-prompt callbacks.
-    pub fn render_interactive(&self, view: EntityId, opts: TranscriptOptions) -> AnyElement {
+    /// The list element; `view` (the transcript entity) is notified when a card is opened or closed.
+    fn render_list(&self, view: EntityId) -> AnyElement {
+        let opts = self.options.clone();
         let ctx = RowContext {
             model: self.model.clone(),
             rows: self.rows.clone(),
-            markdown: self.markdown.clone(),
+            cache: self.cache.clone(),
             open_tools: self.open_tools.clone(),
             open_edit_groups: self.open_edit_groups.clone(),
             open_edit_files: self.open_edit_files.clone(),
             open_thinking: self.open_thinking.clone(),
+            fresh: self.fresh.clone(),
             state: self.state.clone(),
             view,
             copied: opts.copied,
@@ -456,10 +482,24 @@ impl Transcript {
             .relative()
             .size_full()
             .child(
-                gpui::list(self.state.clone(), move |ix, _window, cx| ctx.row(ix, cx)).size_full(),
+                gpui::list(self.state.clone(), move |ix, window, cx| {
+                    tool_card::set_ambient(ambient_enabled(window, cx));
+                    ctx.row(ix, cx)
+                })
+                .size_full(),
             )
             .vertical_scrollbar(&self.state)
             .into_any_element()
+    }
+}
+
+impl Render for Transcript {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Ambient effects (a running card's pulse) follow window activation, which notifies nothing by itself.
+        if self.activation.is_none() {
+            self.activation = Some(notify_on_activation(window, cx));
+        }
+        self.render_list(cx.entity_id())
     }
 }
 
@@ -511,6 +551,18 @@ fn row_search_text(model: &SessionModel, key: RowKey) -> String {
     }
 }
 
+/// Whether [`format_transcript_markdown`] would give anything for `model`.
+pub(crate) fn transcript_has_markdown(model: &SessionModel) -> bool {
+    model.entries.iter().any(|entry| match entry {
+        Entry::User { .. } | Entry::Notice { .. } => true,
+        Entry::Assistant(a) => a.blocks.iter().any(|block| match block {
+            Block::Text(text) => !text.trim().is_empty(),
+            Block::ToolCall(id) => model.tools.contains_key(id),
+            _ => false,
+        }),
+    })
+}
+
 /// Format `model`'s transcript as readable Markdown for the clipboard.
 pub fn format_transcript_markdown(model: &SessionModel) -> String {
     let mut out = String::new();
@@ -551,13 +603,9 @@ pub fn format_transcript_markdown(model: &SessionModel) -> String {
                                     tool_card::summary(run)
                                 );
                                 if let Some(payload) = tool_card::copyable_text(run) {
-                                    let lang = if tool_card::ToolKind::of(&run.name)
-                                        == tool_card::ToolKind::Edit
-                                    {
-                                        "diff"
-                                    } else {
-                                        ""
-                                    };
+                                    let edit = tool_card::ToolKind::of(&run.name)
+                                        == tool_card::ToolKind::Edit;
+                                    let lang = if edit { "diff" } else { "" };
                                     parts.push(format!("{head}\n```{lang}\n{payload}\n```"));
                                 } else {
                                     parts.push(head);
@@ -578,6 +626,15 @@ pub fn format_transcript_markdown(model: &SessionModel) -> String {
         }
     }
     out
+}
+
+/// Whether [`last_assistant_reply`] would give anything for `model`, without building it.
+pub(crate) fn has_assistant_reply(model: &SessionModel) -> bool {
+    model.entries.iter().any(|entry| {
+        matches!(entry, Entry::Assistant(a) if a.blocks.iter().any(
+            |b| matches!(b, Block::Text(t) if !t.trim().is_empty())
+        ))
+    })
 }
 
 /// Return the last assistant entry's text blocks joined by blank lines, if any.
@@ -606,6 +663,17 @@ impl Default for Transcript {
     }
 }
 
+/// How long a freshly appended row keeps its enter animation; longer than the spring takes to settle, so a
+/// row scrolled back into view later never replays it.
+const ENTER_WINDOW: Duration = Duration::from_millis(1000);
+/// The most rows appended at once that still count as live messages; bigger jumps are history loads.
+const MAX_LIVE_APPEND: usize = 4;
+
+/// Whether going from `old_len` to `new_len` rows is a few new messages arriving, not a history load.
+fn is_live_append(old_len: usize, new_len: usize) -> bool {
+    new_len > old_len && new_len - old_len <= MAX_LIVE_APPEND
+}
+
 fn toggle_tool(open: &RefCell<HashSet<String>>, id: &str) {
     let mut open = open.borrow_mut();
     if !open.remove(id) {
@@ -616,11 +684,12 @@ fn toggle_tool(open: &RefCell<HashSet<String>>, id: &str) {
 struct RowContext {
     model: Arc<SessionModel>,
     rows: Rc<Vec<RowKey>>,
-    markdown: Rc<RefCell<HashMap<RowKey, Rc<Vec<MdBlock>>>>>,
+    cache: Rc<RefCell<HashMap<RowKey, Rc<RowCache>>>>,
     open_tools: Rc<RefCell<HashSet<String>>>,
     open_edit_groups: Rc<RefCell<HashMap<String, bool>>>,
     open_edit_files: Rc<RefCell<HashSet<String>>>,
     open_thinking: Rc<RefCell<HashSet<RowKey>>>,
+    fresh: Rc<RefCell<HashMap<RowKey, Instant>>>,
     state: ListState,
     view: EntityId,
     copied: Option<String>,
@@ -631,37 +700,45 @@ struct RowContext {
     worktree_root: Option<SharedString>,
 }
 
+/// The text of entry `entry` to copy: a message or notice, or block `block` of an assistant message.
+fn entry_text(entry: &Entry, block: Option<usize>) -> Option<String> {
+    match (entry, block) {
+        (Entry::User { text, .. } | Entry::Notice { text, .. }, None) => Some(text.clone()),
+        (Entry::Assistant(a), Some(b)) => match a.blocks.get(b) {
+            Some(Block::Text(text) | Block::Thinking(text)) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl RowContext {
+    /// The Copy button of row `ix`'s text: entry `entry`'s message, or its block `block`. The text is read from
+    /// the shared entry when the button is clicked.
     fn copy_button(
         &self,
         copy_key: String,
         selector: String,
         tooltip: &'static str,
-        payload: String,
         show_label: bool,
+        (entry, block): (usize, Option<usize>),
     ) -> Option<Button> {
         let on_copy = self.on_copy.clone()?;
-        let is_copied = self.copied.as_deref() == Some(copy_key.as_str());
-        let label = if is_copied {
-            "Copied"
-        } else if show_label {
-            "Copy"
-        } else {
-            ""
-        };
+        let shared = self.model.entries.shared(entry)?.clone();
         Some(
-            Button::new(SharedString::from(format!("omp-btn-{copy_key}")), label)
-                .icon(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
+            CopyButton::new(SharedString::from(format!("omp-btn-{copy_key}")), copy_key)
+                .labels(if show_label { "Copy" } else { "" }, "Copied")
                 .tooltip(tooltip)
                 .selector(selector)
-                .on_click(move |_, _, cx| on_copy(copy_key.clone(), payload.clone(), cx)),
+                .build(self.copied.as_deref(), on_copy, move || {
+                    entry_text(&shared, block)
+                }),
         )
+    }
+
+    /// Row `key`'s cache, made on first use.
+    fn row_cache(&self, key: RowKey) -> Rc<RowCache> {
+        self.cache.borrow_mut().entry(key).or_default().clone()
     }
 
     fn row(&self, ix: usize, cx: &mut App) -> AnyElement {
@@ -685,15 +762,15 @@ impl RowContext {
                                 copy_key,
                                 format!("omp-copy-user-{ix}"),
                                 "Copy message",
-                                text.clone(),
                                 false,
+                                (i, None),
                             )
                         })
                         .flatten();
                     let edit_btn = (!from_agent && !text.trim().is_empty())
                         .then(|| {
                             let on_edit = self.on_edit_prompt.clone()?;
-                            let draft_text = text.clone();
+                            let shared = self.model.entries.shared(i)?.clone();
                             Some(
                                 Button::new(SharedString::from(format!("omp-edit-user-{ix}")), "")
                                     .icon(IconName::PenTool)
@@ -701,7 +778,11 @@ impl RowContext {
                                     .size(ButtonSize::Compact)
                                     .tooltip("Edit in composer")
                                     .selector(format!("omp-edit-user-{ix}"))
-                                    .on_click(move |_, _, cx| on_edit(draft_text.clone(), cx)),
+                                    .on_click(move |_, _, cx| {
+                                        if let Some(text) = entry_text(&shared, None) {
+                                            on_edit(text, cx);
+                                        }
+                                    }),
                             )
                         })
                         .flatten();
@@ -736,8 +817,8 @@ impl RowContext {
                                 copy_key,
                                 format!("omp-copy-notice-{ix}"),
                                 "Copy notice",
-                                text.clone(),
                                 false,
+                                (i, None),
                             )
                         })
                         .flatten();
@@ -761,10 +842,10 @@ impl RowContext {
                 end_entry,
                 end_block,
             } => {
-                let runs: Vec<&xctx_omp::ToolRun> =
+                let runs: Vec<&Arc<xctx_omp::ToolRun>> =
                     edit_group_ids(&self.model, start_entry, start_block, end_entry, end_block)
                         .into_iter()
-                        .filter_map(|id| self.model.tools.get(id))
+                        .filter_map(|id| self.model.tools.shared(id))
                         .collect();
                 if let Some(first) = runs.first() {
                     let group_id = first.id.clone();
@@ -859,6 +940,7 @@ impl RowContext {
                             worktree_root: self.worktree_root.as_deref(),
                             select: self.select.as_ref(),
                             row_ix: ix,
+                            highlights: Some(&self.row_cache(key).highlights),
                         },
                         &mut seg_ix,
                         &theme,
@@ -869,12 +951,8 @@ impl RowContext {
             }
             RowKey::Block { entry, block: b } => match block(&self.model, entry, b) {
                 Some(Block::Text(text)) => {
-                    let parsed = self
-                        .markdown
-                        .borrow_mut()
-                        .entry(key)
-                        .or_insert_with(|| Rc::new(markdown::parse(text)))
-                        .clone();
+                    let cache = self.row_cache(key);
+                    let parsed = cache.markdown.get_or_init(|| markdown::parse(text));
                     let next_same_entry = matches!(
                         self.rows.get(ix + 1),
                         Some(
@@ -898,28 +976,22 @@ impl RowContext {
                         copy_key,
                         format!("omp-copy-assistant-{ix}"),
                         "Copy response",
-                        text.clone(),
                         is_turn_tail,
+                        (entry, Some(b)),
                     );
                     let group_name: SharedString = format!("omp-assistant-group-{ix}").into();
-                    let md = if let Some(sel) = &self.select {
-                        markdown::render_selectable(
-                            &parsed,
-                            &format!("row-{ix}"),
-                            self.copied.as_deref(),
-                            self.on_copy.clone(),
-                            (sel, ix, &mut seg_ix),
-                            &theme,
-                        )
-                    } else {
-                        markdown::render_with_copy(
-                            &parsed,
-                            &format!("row-{ix}"),
-                            self.copied.as_deref(),
-                            self.on_copy.clone(),
-                            &theme,
-                        )
-                    };
+                    let scope = format!("row-{ix}");
+                    let md = markdown::render(
+                        parsed,
+                        markdown::RenderOptions {
+                            scope: &scope,
+                            copied: self.copied.as_deref(),
+                            highlights: Some(&cache.highlights),
+                        },
+                        self.on_copy.clone(),
+                        self.select.as_ref().map(|sel| (sel, ix, &mut seg_ix)),
+                        &theme,
+                    );
                     let mut col = div()
                         .group(group_name.clone())
                         .relative()
@@ -949,7 +1021,7 @@ impl RowContext {
                         }
                     } else if let Some(btn) = copy_btn {
                         col = col.child(
-                            div()
+                            hover_actions(group_name, is_copied)
                                 .absolute()
                                 .top(px(-2.0))
                                 .right_0()
@@ -957,39 +1029,39 @@ impl RowContext {
                                 .border_1()
                                 .border_color(theme.border_subtle.alpha(0.6))
                                 .bg(theme.glass(theme.overlay, 0.85))
-                                .when(!is_copied, |pill| {
-                                    pill.opacity(0.0)
-                                        .group_hover(group_name, |s| s.opacity(1.0))
-                                })
                                 .child(btn),
                         );
                     }
                     col.into_any_element()
                 }
                 Some(Block::Thinking(text)) => {
-                    self.thinking_row(ix, key, text, &mut seg_ix, &theme)
+                    self.thinking_row(ix, key, (entry, b), text, &mut seg_ix, &theme)
                 }
-                Some(Block::ToolCall(id)) => match self.model.tools.get(id) {
+                Some(Block::ToolCall(id)) => match self.model.tools.shared(id) {
                     Some(run) => {
                         let open = self.open_tools.borrow().contains(id);
                         let tools = self.open_tools.clone();
                         let state = self.state.clone();
                         let view = self.view;
                         let id = id.clone();
-                        tool_card::card_in_worktree(
-                            run,
-                            open,
-                            Box::new(move |_, _, cx| {
-                                toggle_tool(&tools, &id);
-                                state.remeasure_items(ix..ix + 1);
-                                cx.notify(view);
-                            }),
-                            self.copied.as_deref(),
-                            self.on_copy.clone(),
-                            self.on_open_file.clone(),
-                            self.worktree_root.as_deref(),
-                            self.select.as_ref(),
-                            ix,
+                        let cache = self.row_cache(key);
+                        tool_card::card(
+                            tool_card::CardProps {
+                                run,
+                                expanded: open,
+                                on_toggle: Box::new(move |_, _, cx| {
+                                    toggle_tool(&tools, &id);
+                                    state.remeasure_items(ix..ix + 1);
+                                    cx.notify(view);
+                                }),
+                                copied: self.copied.as_deref(),
+                                on_copy: self.on_copy.clone(),
+                                on_open_file: self.on_open_file.clone(),
+                                worktree_root: self.worktree_root.as_deref(),
+                                select: self.select.as_ref(),
+                                row_ix: ix,
+                                highlights: Some(&cache.highlights),
+                            },
                             &mut seg_ix,
                             &theme,
                         )
@@ -1002,21 +1074,42 @@ impl RowContext {
         };
         let prev = ix.checked_sub(1).and_then(|p| self.rows.get(p)).copied();
         let (pad_top, pad_bottom) = row_spacing(&self.model, prev, key);
-        div()
+        let row = div()
             .flex()
             .justify_center()
             .w_full()
             .px(Theme::SPACE_4)
             .pt(pad_top)
             .pb(pad_bottom)
-            .child(div().w_full().max_w(px(880.0)).min_w_0().child(content))
+            .child(div().w_full().max_w(px(880.0)).min_w_0().child(content));
+        let is_fresh = self
+            .fresh
+            .borrow()
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < ENTER_WINDOW);
+        if is_fresh {
+            // Springs in with a small overshoot; a retarget-free one-shot that stops asking for frames once
+            // settled and snaps under reduced motion.
+            row.with_spring(
+                SharedString::from(format!("omp-row-enter-{key:?}")),
+                SpringAnimation::new(SPRING_BOUNCY).to(1.0f32).from(0.0),
+                |el, v| {
+                    el.relative()
+                        .top(px((1.0 - v) * 14.0))
+                        .opacity(v.clamp(0.0, 1.0))
+                },
+            )
             .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     fn thinking_row(
         &self,
         ix: usize,
         key: RowKey,
+        (entry, block): (usize, usize),
         text: &str,
         seg_ix: &mut usize,
         theme: &Theme,
@@ -1033,8 +1126,8 @@ impl RowContext {
                     format!("thinking-{ix}"),
                     format!("omp-copy-thinking-{ix}"),
                     "Copy thinking",
-                    text.to_owned(),
                     false,
+                    (entry, Some(block)),
                 )
             })
             .flatten();
@@ -1294,16 +1387,7 @@ fn user_row(
                 )
                 .when(has_actions, |row| {
                     row.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(2.0))
-                            .when(!is_copied, |actions| {
-                                actions
-                                    .opacity(0.0)
-                                    .group_hover(group_name, |s| s.opacity(1.0))
-                            })
+                        hover_actions(group_name, is_copied)
                             .children(edit_btn)
                             .children(copy_btn),
                     )
@@ -1410,20 +1494,12 @@ fn notice_row(
             ),
         )
         .child(div().flex_1().min_w_0().child(body))
-        .children(copy_btn.map(|btn| {
-            div()
-                .flex_none()
-                .when(!is_copied, |wrap| {
-                    wrap.opacity(0.0)
-                        .group_hover(group_name, |s| s.opacity(1.0))
-                })
-                .child(btn)
-        }))
+        .children(copy_btn.map(|btn| hover_actions(group_name, is_copied).child(btn)))
         .into_any_element()
 }
 
 fn stop_row(a: &AssistantEntry, theme: &Theme) -> AnyElement {
-    let aborted = a.stop_reason.as_deref() == Some("aborted") && a.error.is_none();
+    let aborted = a.stop_reason == Some(StopReason::Aborted) && a.error.is_none();
     let text = match (&a.error, aborted) {
         (Some(error), _) => error.clone(),
         (None, true) => "Stopped".to_owned(),
@@ -1458,7 +1534,7 @@ mod tests {
 
     fn model(entries: Vec<Entry>) -> SessionModel {
         let mut model = SessionModel::new();
-        model.entries = entries;
+        model.entries = entries.into();
         model
     }
 
@@ -1469,6 +1545,15 @@ mod tests {
             streaming: true,
             ..AssistantEntry::default()
         })
+    }
+
+    #[test]
+    fn only_a_few_new_rows_count_as_live() {
+        assert!(is_live_append(3, 4));
+        assert!(is_live_append(0, 1));
+        assert!(!is_live_append(0, 40));
+        assert!(!is_live_append(5, 5));
+        assert!(!is_live_append(5, 3));
     }
 
     #[test]
@@ -1641,7 +1726,7 @@ mod tests {
 
         // Mutating an edit inside the group invalidates the EditGroup row at index 1.
         let mut updated = grouped.clone();
-        updated.tools.get_mut("e2").unwrap().details = json!({"diff": "-2|c\n+2|updated\n"});
+        updated.tools.get_mut("e2").expect("e2").details = json!({"diff": "-2|c\n+2|updated\n"});
         let mut rows_after = Vec::new();
         build_rows(&updated, &mut rows_after);
         assert_eq!(first_change(&grouped, &rows, &updated, &rows_after), 1);

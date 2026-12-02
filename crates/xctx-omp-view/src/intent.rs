@@ -112,11 +112,6 @@ pub enum OmpIntent {
     Fork,
     /// Start a fresh session in this pane.
     NewSession,
-    /// Switch this pane to an existing persisted session file.
-    SwitchSession {
-        /// Full path to the `.jsonl` session file on disk.
-        path: String,
-    },
     /// Rename the active session.
     RenameSession {
         /// New display name for the session.
@@ -193,7 +188,6 @@ impl OmpIntent {
             OmpIntent::Compact { instructions } => Command::compact(instructions.as_deref()),
             OmpIntent::Fork => Command::fork(None),
             OmpIntent::NewSession => Command::new_session(),
-            OmpIntent::SwitchSession { path } => Command::switch_session(path),
             OmpIntent::RenameSession { name } => Command::set_session_name(name),
             OmpIntent::SetFastMode { enabled } => Command::set_fast_mode(*enabled),
             OmpIntent::SetSlowMode { enabled } => Command::set_slow_mode(*enabled),
@@ -341,12 +335,6 @@ mod tests {
         );
         assert_eq!(wire(OmpIntent::Fork), json!({"type": "fork"}));
         assert_eq!(wire(OmpIntent::NewSession), json!({"type": "new_session"}));
-        assert_eq!(
-            wire(OmpIntent::SwitchSession {
-                path: "/tmp/s1.jsonl".into()
-            }),
-            json!({"type": "switch_session", "sessionPath": "/tmp/s1.jsonl"})
-        );
         assert_eq!(
             wire(OmpIntent::RenameSession {
                 name: "Ship fix".into()

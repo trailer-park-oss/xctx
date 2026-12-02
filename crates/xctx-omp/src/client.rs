@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::codec::{Decoder, encode_line};
-use crate::command::Command;
+use crate::command::{Command, CommandKind};
 use crate::error::{OmpError, Result};
 use crate::frame::{Frame, Ready};
 use crate::model::SessionModel;
@@ -36,8 +36,6 @@ pub struct LaunchSpec {
     pub cwd: PathBuf,
     /// Environment variables to set.
     pub env: Vec<(OsString, OsString)>,
-    /// Environment variables to remove (an outer xctx's agent identity, for one).
-    pub env_remove: Vec<OsString>,
     /// How long each handshake step may take.
     pub handshake_timeout: Duration,
 }
@@ -50,7 +48,6 @@ impl LaunchSpec {
             args: Vec::new(),
             cwd: cwd.into(),
             env: Vec::new(),
-            env_remove: Vec::new(),
             handshake_timeout: Duration::from_secs(30),
         }
     }
@@ -109,9 +106,6 @@ impl OmpClient {
         for (key, value) in &spec.env {
             process.env(key, value);
         }
-        for key in &spec.env_remove {
-            process.env_remove(key);
-        }
         let mut child = process.spawn().map_err(|source| OmpError::Spawn {
             program: spec.program.display().to_string(),
             source,
@@ -153,7 +147,7 @@ impl OmpClient {
                 timeout,
                 "negotiate_protocol",
                 &mut startup,
-                |f| matches!(f, Frame::Response(r) if r.command == "negotiate_protocol"),
+                |f| matches!(f, Frame::Response(r) if r.kind() == CommandKind::NegotiateProtocol),
             )?;
         }
         client.send(&Command::set_event_filter_delta().with_id("handshake-filter"))?;
@@ -180,13 +174,6 @@ impl OmpClient {
     /// Close omp's input so it shuts down, as omp does on end of input. Frames keep arriving until it exits.
     pub fn close_input(&mut self) {
         self.commands = None;
-    }
-
-    /// Stop the child now.
-    pub fn kill(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-        }
     }
 }
 

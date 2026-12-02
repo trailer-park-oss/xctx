@@ -3,7 +3,7 @@
 //! thumb. Kept apart from painting so it can be tested without a window.
 
 use gpui::{Pixels, Point, Rgba, px};
-use xctx_term::{Cell, CellFlags, SelectionSpan, Side, ViewportPoint};
+use xctx_term::{Cell, CellFlags, SelectionSpan, Side, TermSize, ViewportPoint};
 
 use crate::theme::TerminalTheme;
 
@@ -17,8 +17,9 @@ pub struct CellMetrics {
 }
 
 impl CellMetrics {
-    /// The number of whole columns and rows that fit in `width` x `height`, at least 2x1
-    /// (the smallest grid a session accepts) and at most `u16::MAX` each.
+    /// The number of whole columns and rows that fit in `width` x `height`, at least
+    /// [`TermSize::MIN_COLS`] x [`TermSize::MIN_ROWS`] (the smallest grid a session accepts)
+    /// and at most `u16::MAX` each.
     pub fn grid_size(&self, width: Pixels, height: Pixels) -> (u16, u16) {
         let fit = |extent: Pixels, cell: Pixels, min: u16| -> u16 {
             if cell <= px(0.0) {
@@ -34,9 +35,17 @@ impl CellMetrics {
             }
         };
         (
-            fit(width, self.cell_width, 2),
-            fit(height, self.line_height, 1),
+            fit(width, self.cell_width, TermSize::MIN_COLS),
+            fit(height, self.line_height, TermSize::MIN_ROWS),
         )
+    }
+
+    /// The terminal size for a grid of `width` x `height`: [`CellMetrics::grid_size`] cells of
+    /// [`CellMetrics::cell_size_pixels`].
+    pub fn term_size(&self, width: Pixels, height: Pixels) -> TermSize {
+        let (cols, rows) = self.grid_size(width, height);
+        let (cell_width, cell_height) = self.cell_size_pixels();
+        TermSize::new(cols, rows, cell_width, cell_height)
     }
 
     /// The cell size in whole pixels, as reported to programs that ask for it.
@@ -415,6 +424,10 @@ mod tests {
         assert_eq!(m.grid_size(px(807.9), px(495.0)), (100, 30));
         assert_eq!(m.grid_size(px(0.0), px(0.0)), (2, 1));
         assert_eq!(m.cell_size_pixels(), (8, 16));
+        assert_eq!(
+            m.term_size(px(800.0), px(480.0)),
+            TermSize::new(100, 30, 8, 16)
+        );
     }
 
     #[test]

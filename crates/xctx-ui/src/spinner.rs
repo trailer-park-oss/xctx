@@ -1,17 +1,17 @@
 //! Self-contained [`Spinner`] GPUI entity for running activity indicators.
 //!
-//! Per Performance Rule 4 in `docs/m6.md`, `Spinner` is its own GPUI entity so each animation
+//! Per performance rule 3 in `docs/architecture.md`, `Spinner` is its own GPUI entity so each animation
 //! frame notifies only the spinner view and never re-renders the parent workspace or pane tree.
-//! When reduced motion is enabled via [`MotionSettings`] or [`gpui::App::reduce_motion`], the
-//! spinner renders statically and schedules zero animation frames.
+//! When reduced motion is enabled, or the window is inactive ([`ambient_enabled`]), the spinner
+//! renders statically and schedules zero animation frames; it resumes when the window activates.
 
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Hsla, Radians, Window, prelude::*, radians};
+use gpui::{Context, Radians, Subscription, Window, prelude::*, radians};
 
 use crate::icon::{Icon, IconName, IconSize};
-use crate::motion::{MotionSettings, SPINNER_PERIOD};
+use crate::motion::{SPINNER_PERIOD, ambient_enabled, notify_on_activation};
 use crate::theme::Tone;
 
 /// Compute the rotation angle of a spinner at `elapsed` within `period`.
@@ -33,11 +33,9 @@ pub fn spinner_angle(elapsed: Duration, period: Duration, reduced_motion: bool) 
 /// entity.
 pub struct Spinner {
     size: IconSize,
-    color: Option<Hsla>,
-    tone: Tone,
     active: bool,
-    period: Duration,
     started_at: Instant,
+    activation: Option<Subscription>,
 }
 
 impl Default for Spinner {
@@ -51,11 +49,9 @@ impl Spinner {
     pub fn new() -> Self {
         Self {
             size: IconSize::Sm,
-            color: None,
-            tone: Tone::Accent,
             active: true,
-            period: SPINNER_PERIOD,
             started_at: Instant::now(),
+            activation: None,
         }
     }
 
@@ -63,35 +59,6 @@ impl Spinner {
     pub fn size(mut self, size: IconSize) -> Self {
         self.size = size;
         self
-    }
-
-    /// Override the colour explicitly.
-    pub fn color(mut self, color: Hsla) -> Self {
-        self.color = Some(color);
-        self
-    }
-
-    /// Set the semantic tone (used when no explicit [`Spinner::color`] is set).
-    pub fn tone(mut self, tone: Tone) -> Self {
-        self.tone = tone;
-        self
-    }
-
-    /// Set whether the spinner starts active (spinning) or idle (static).
-    pub fn active(mut self, active: bool) -> Self {
-        self.active = active;
-        self
-    }
-
-    /// Set a custom revolution period.
-    pub fn period(mut self, period: Duration) -> Self {
-        self.period = period;
-        self
-    }
-
-    /// Whether the spinner is currently marked active.
-    pub fn is_active(&self) -> bool {
-        self.active
     }
 
     /// Toggle whether the spinner is active, notifying only this entity.
@@ -104,50 +71,25 @@ impl Spinner {
             cx.notify();
         }
     }
-
-    /// Update the spinner's semantic tone and repaint this entity.
-    pub fn set_tone(&mut self, tone: Tone, cx: &mut Context<Self>) {
-        if self.tone != tone {
-            self.tone = tone;
-            cx.notify();
-        }
-    }
-
-    /// Update the spinner's explicit colour override and repaint this entity.
-    pub fn set_color(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
-        if self.color != color {
-            self.color = color;
-            cx.notify();
-        }
-    }
-
-    /// Update the spinner's size and repaint this entity.
-    pub fn set_size(&mut self, size: IconSize, cx: &mut Context<Self>) {
-        if self.size != size {
-            self.size = size;
-            cx.notify();
-        }
-    }
 }
 
 impl Render for Spinner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = MotionSettings::is_reduced(cx);
+        if self.active && self.activation.is_none() {
+            self.activation = Some(notify_on_activation(window, cx));
+        }
         let (icon_name, angle) = if !self.active {
             (IconName::Idle, None)
-        } else if reduced {
-            // Static running glyph when reduced motion is enabled; schedule no frames.
+        } else if !ambient_enabled(window, cx) {
+            // Reduced motion or inactive window: static running glyph, no frames scheduled.
             (IconName::Running, None)
         } else {
-            let angle = spinner_angle(self.started_at.elapsed(), self.period, false);
+            let angle = spinner_angle(self.started_at.elapsed(), SPINNER_PERIOD, false);
             window.request_animation_frame();
             (IconName::Running, Some(angle))
         };
 
-        let mut icon = Icon::new(icon_name).size(self.size).tone(self.tone);
-        if let Some(color) = self.color {
-            icon = icon.color(color);
-        }
+        let mut icon = Icon::new(icon_name).size(self.size).tone(Tone::Accent);
         if let Some(angle) = angle {
             icon = icon.rotation(angle);
         }

@@ -1,15 +1,18 @@
 //! The session as a pane shows it: a pure reducer from omp's frames to state.
 //!
 //! [`SessionModel::apply`] takes one [`Frame`] and returns the [`Effect`]s the host has to carry out (commands to
-//! send, gates to raise, phase changes). It never reads a clock or a file, so every test replays a recorded
+//! send, pages to open). It never reads a clock or a file, so every test replays a recorded
 //! conversation and compares snapshots. What it does not know, it ignores.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::command::{Command, SubagentLevel};
-use crate::frame::{Frame, PromptResult, Ready, Response, UiMethod, UiRequest};
+use crate::command::{Command, CommandKind, SubagentLevel};
+use crate::frame::{Frame, PromptResult, Response, UiMethod, UiRequest};
+pub use crate::shared::{Entries, EntriesIter, ToolRuns};
+pub use crate::status::{BtwStatus, StopReason, SubagentStatus, TodoStatus};
 
 /// How loud a [`Entry::Notice`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +47,8 @@ pub struct AssistantEntry {
     pub blocks: Vec<Block>,
     /// Whether more is coming.
     pub streaming: bool,
-    /// Why it stopped (`stop`, `toolUse`, `error`, `aborted`, ...), once it has.
-    pub stop_reason: Option<String>,
+    /// Why it stopped, once it has.
+    pub stop_reason: Option<StopReason>,
     /// The provider's error text when it stopped on one.
     pub error: Option<String>,
     /// The model that wrote it.
@@ -116,54 +119,11 @@ pub enum Phase {
     NeedsYou,
 }
 
-/// What the user must answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GateKind {
-    /// A tool wants permission.
-    Approval {
-        /// The tool.
-        tool: String,
-        /// What it will do.
-        detail: String,
-    },
-    /// An HTML form from the `ask` tool.
-    Form,
-    /// A question with options.
-    Select,
-    /// Yes or no.
-    Confirm,
-    /// One line of text.
-    Input,
-    /// Several lines of text.
-    Editor,
-    /// Several questions.
-    Ask,
-}
-
-/// A blocking request, summarised for the Inbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gate {
-    /// The request id; answering it clears the gate.
-    pub request_id: String,
-    /// What kind.
-    pub kind: GateKind,
-    /// A one-line title.
-    pub title: String,
-}
-
 /// What the host has to do after a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Send this to omp.
     Send(Command),
-    /// The phase changed.
-    PhaseChanged(Phase),
-    /// The agent now waits for the user.
-    GateRaised(Gate),
-    /// A request is no longer pending (answered elsewhere, timed out or cancelled).
-    GateCleared(String),
-    /// omp reported which session the process runs.
-    SessionBound(SessionInfo),
     /// A login flow wants this page opened.
     OpenUrl(String),
 }
@@ -233,8 +193,8 @@ pub struct QueueState {
 pub struct Todo {
     /// What to do.
     pub content: String,
-    /// `pending`, `in_progress`, `completed` or `abandoned`.
-    pub status: String,
+    /// Where it is.
+    pub status: TodoStatus,
 }
 
 /// A phase of the todo list.
@@ -266,8 +226,8 @@ pub struct BtwRecord {
     pub question: String,
     /// The answer so far.
     pub answer: String,
-    /// `running`, `done`, `cancelled` or `error`.
-    pub status: String,
+    /// Where it is.
+    pub status: BtwStatus,
 }
 
 /// A subagent the agent started.
@@ -281,8 +241,8 @@ pub struct Subagent {
     pub task: String,
     /// The tool call that started it.
     pub parent_tool_call_id: String,
-    /// `started`, `running`, `completed`, `failed` or `aborted`.
-    pub status: String,
+    /// Where it is.
+    pub status: SubagentStatus,
     /// Its own session file.
     pub session_file: Option<String>,
     /// Tools it has run.
@@ -304,14 +264,15 @@ const HISTORY_PAGE_LIMIT: u32 = 100;
 const MAX_HISTORY_PAGES: u32 = 200;
 
 /// The state of one omp session as a pane shows it.
+///
+/// Cloning it is cheap: the transcript, the tool calls and the slash commands are shared with the clone, and an
+/// entry or call is copied only when the reducer changes one a clone still holds.
 #[derive(Debug, Clone, Default)]
 pub struct SessionModel {
-    /// The `ready` frame.
-    pub ready: Option<Ready>,
     /// The transcript.
-    pub entries: Vec<Entry>,
+    pub entries: Entries,
     /// Every tool call by id.
-    pub tools: HashMap<String, ToolRun>,
+    pub tools: ToolRuns,
     /// The session the process runs.
     pub session: SessionInfo,
     /// The model.
@@ -331,7 +292,7 @@ pub struct SessionModel {
     /// The goal, as omp reports it.
     pub goal: Option<Value>,
     /// The slash commands.
-    pub commands: Vec<SlashCommand>,
+    pub commands: Arc<Vec<SlashCommand>>,
     /// Requests that wait for the user, oldest first.
     pub pending_ui: Vec<UiRequest>,
     /// Status segments omp's extensions set.
@@ -438,28 +399,19 @@ impl SessionModel {
         self.pending_ui.iter().find(|r| r.blocks())
     }
 
-    /// Record that request `id` was answered, and return what changed: its gate clearing and, when that was the
-    /// last thing waiting on the user, the phase. Empty when it is not pending. The host sends the answer itself.
-    pub fn resolve_ui(&mut self, id: &str) -> Vec<Effect> {
-        let before = self.phase();
-        let Some(at) = self.pending_ui.iter().position(|r| r.id == id) else {
-            return Vec::new();
-        };
-        self.pending_ui.remove(at);
-        let mut effects = vec![Effect::GateCleared(id.to_owned())];
-        let after = self.phase();
-        if after != before {
-            effects.push(Effect::PhaseChanged(after));
+    /// Record that request `id` was answered, so it is no longer pending. Does nothing when it is not pending.
+    /// The host sends the answer itself.
+    pub fn resolve_ui(&mut self, id: &str) {
+        if let Some(at) = self.pending_ui.iter().position(|r| r.id == id) {
+            self.pending_ui.remove(at);
         }
-        effects
     }
 
     /// Apply one frame; return what the host has to do.
     pub fn apply(&mut self, frame: Frame) -> Vec<Effect> {
-        let before = self.phase();
         let mut effects = Vec::new();
         match frame {
-            Frame::Ready(ready) => self.ready = Some(ready),
+            Frame::Ready(_) => {}
             Frame::Response(response) => self.on_response(&response, &mut effects),
             Frame::PromptResult(result) => self.on_prompt_result(&result),
             Frame::SessionSettled => {
@@ -473,10 +425,6 @@ impl SessionModel {
             Frame::Ui(request) => self.on_ui(request, &mut effects),
             Frame::Event { kind, value } => self.on_event(&kind, &value, &mut effects),
             Frame::Unknown(_) => {}
-        }
-        let after = self.phase();
-        if after != before {
-            effects.push(Effect::PhaseChanged(after));
         }
         effects
     }
@@ -493,7 +441,7 @@ impl SessionModel {
             .entry(id.to_owned())
             .or_insert_with(|| Subagent {
                 id: id.to_owned(),
-                status: "started".to_owned(),
+                status: SubagentStatus::Started,
                 ..Subagent::default()
             });
         if let Some(v) = s(payload, "agent") {
@@ -509,7 +457,7 @@ impl SessionModel {
             sub.session_file = Some(v.to_owned());
         }
         if let Some(v) = s(payload, "status").or_else(|| s(progress, "status")) {
-            v.clone_into(&mut sub.status);
+            sub.status = SubagentStatus::parse(v);
         }
         if let Some(v) = progress.get("toolCount").and_then(Value::as_u64) {
             sub.tool_count = v;
@@ -555,10 +503,11 @@ impl SessionModel {
             return;
         }
         let data = &response.data;
-        match response.command.as_str() {
-            "get_state" => self.apply_state(data, effects),
-            "get_available_commands" => self.apply_commands(data),
-            "get_session_stats" => {
+        let cancelled = data.get("cancelled").and_then(Value::as_bool) == Some(true);
+        match response.kind() {
+            CommandKind::GetState => self.apply_state(data, effects),
+            CommandKind::GetAvailableCommands => self.apply_commands(data),
+            CommandKind::GetSessionStats => {
                 self.stats = Stats {
                     tokens: data
                         .pointer("/tokens/total")
@@ -568,21 +517,21 @@ impl SessionModel {
                     tool_calls: data.get("toolCalls").and_then(Value::as_u64).unwrap_or(0),
                 };
             }
-            "get_btw_history" => {
+            CommandKind::GetBtwHistory => {
                 self.btw = data
                     .get("records")
                     .and_then(Value::as_array)
                     .map(|a| a.iter().filter_map(btw_record).collect())
                     .unwrap_or_default();
             }
-            "get_subagents" => {
+            CommandKind::GetSubagents => {
                 if let Some(list) = data.get("subagents").and_then(Value::as_array) {
                     for item in list {
                         self.merge_subagent(item);
                     }
                 }
             }
-            "new_session" if data.get("cancelled").and_then(Value::as_bool) != Some(true) => {
+            CommandKind::NewSession if !cancelled => {
                 self.reset_session_view();
                 self.history_gen = self.history_gen.wrapping_add(1);
                 self.history_loading = false;
@@ -592,28 +541,28 @@ impl SessionModel {
                     Command::get_session_stats().with_id("session-stats"),
                 ));
             }
-            "open_session" | "fork" | "switch_session"
-                if data.get("cancelled").and_then(Value::as_bool) != Some(true) =>
-            {
+            CommandKind::OpenSession | CommandKind::Fork if !cancelled => {
                 self.reset_session_view();
                 effects.push(Effect::Send(Command::get_state().with_id("session-state")));
                 self.start_history_load(effects);
             }
-            "get_messages_page" => self.apply_messages_page(response.id.as_deref(), data, effects),
-            "set_session_name" => {
+            CommandKind::GetMessagesPage => {
+                self.apply_messages_page(response.id.as_deref(), data, effects);
+            }
+            CommandKind::SetSessionName => {
                 effects.push(Effect::Send(Command::get_state().with_id("rename-state")));
             }
-            "set_fast_mode" => {
+            CommandKind::SetFastMode => {
                 if let Some(enabled) = data.get("enabled").and_then(Value::as_bool) {
                     self.fast_mode = enabled;
                 }
             }
-            "set_slow_mode" => {
+            CommandKind::SetSlowMode => {
                 if let Some(enabled) = data.get("enabled").and_then(Value::as_bool) {
                     self.slow_mode = enabled;
                 }
             }
-            "export_html" => {
+            CommandKind::ExportHtml => {
                 if let Some(path) = s(data, "path") {
                     self.notice(Level::Info, format!("Exported session HTML to {path}"));
                 } else {
@@ -714,78 +663,21 @@ impl SessionModel {
     }
 
     fn apply_history_message(&mut self, message: &Value) {
-        match s(message, "role") {
-            Some("user") => {
-                let content = &message["content"];
-                self.insert_history_entry(Entry::User {
-                    text: content_text(content),
-                    images: image_count(content),
-                    from_agent: s(message, "attribution") == Some("agent"),
-                });
+        match decode_message(message) {
+            Message::User(entry) => self.insert_history_entry(entry),
+            Message::Assistant(message) => {
+                let id = s(message, "id").unwrap_or_default().to_owned();
+                let entry = self.assistant_entry(message, id, false);
+                self.insert_history_entry(Entry::Assistant(entry));
             }
-            Some("assistant") => {
-                let blocks = self.blocks_from(&message["content"]);
-                self.insert_history_entry(Entry::Assistant(AssistantEntry {
-                    message_id: s(message, "id").unwrap_or_default().to_owned(),
-                    blocks,
-                    streaming: false,
-                    stop_reason: s(message, "stopReason").map(str::to_owned),
-                    error: s(message, "errorMessage").map(str::to_owned),
-                    model: s(message, "model").map(str::to_owned),
-                }));
-            }
-            Some("toolResult") => {
-                let id = s(message, "toolCallId").unwrap_or_default().to_owned();
-                if id.is_empty() {
-                    return;
-                }
-                self.ensure_tool(&id, s(message, "toolName"), None);
-                let failed = message
-                    .get("isError")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(run) = self.tools.get_mut(&id) {
-                    run.state = if failed {
-                        ToolState::Failed
-                    } else {
-                        ToolState::Done
-                    };
-                    run.output = content_text(&message["content"]);
-                    run.details = message.get("details").cloned().unwrap_or(Value::Null);
-                }
-            }
-            Some("bashExecution") => {
-                let cmd = s(message, "command").unwrap_or_default();
-                let out = s(message, "output").unwrap_or_default();
-                let text = match (cmd.is_empty(), out.is_empty()) {
-                    (false, false) => format!("$ {cmd}\n{out}"),
-                    (false, true) => format!("$ {cmd}"),
-                    (true, false) => out.to_owned(),
-                    (true, true) => return,
-                };
+            Message::ToolResult(result) => self.apply_tool_result(&result),
+            Message::Bash(text) | Message::Summary(text) | Message::Custom(text) => {
                 self.insert_history_entry(Entry::Notice {
                     level: Level::Info,
                     text: strip_ansi(&text),
                 });
             }
-            Some("compactionSummary" | "branchSummary") => {
-                if let Some(summary) = s(message, "summary").filter(|t| !t.trim().is_empty()) {
-                    self.insert_history_entry(Entry::Notice {
-                        level: Level::Info,
-                        text: strip_ansi(summary),
-                    });
-                }
-            }
-            Some(_) if message.get("display").and_then(Value::as_bool) != Some(false) => {
-                let text = content_text(&message["content"]);
-                if !text.is_empty() {
-                    self.insert_history_entry(Entry::Notice {
-                        level: Level::Info,
-                        text: strip_ansi(&text),
-                    });
-                }
-            }
-            Some(_) | None => {}
+            Message::Hidden => {}
         }
     }
 
@@ -850,10 +742,7 @@ impl SessionModel {
             file: s(data, "sessionFile").map(str::to_owned),
             name: s(data, "sessionName").map(str::to_owned),
         };
-        if session != self.session {
-            self.session = session.clone();
-            effects.push(Effect::SessionBound(session));
-        }
+        self.session = session;
         // If omp started directly on a resumed session (e.g. via CLI flags rather than `open_session`)
         // and reports prior messages we have not hydrated yet, fetch its transcript now.
         if data
@@ -870,11 +759,12 @@ impl SessionModel {
     }
 
     fn apply_commands(&mut self, data: &Value) {
-        self.commands = data
-            .get("commands")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(slash_command).collect())
-            .unwrap_or_default();
+        self.commands = Arc::new(
+            data.get("commands")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(slash_command).collect())
+                .unwrap_or_default(),
+        );
     }
 
     fn on_prompt_result(&mut self, result: &PromptResult) {
@@ -893,10 +783,8 @@ impl SessionModel {
     fn on_ui(&mut self, request: UiRequest, effects: &mut Vec<Effect>) {
         match &request.method {
             UiMethod::Cancel { target_id } => {
-                let target = target_id.clone();
-                if let Some(at) = self.pending_ui.iter().position(|r| r.id == target) {
+                if let Some(at) = self.pending_ui.iter().position(|r| r.id == *target_id) {
                     self.pending_ui.remove(at);
-                    effects.push(Effect::GateCleared(target));
                 }
             }
             UiMethod::Notify { message, level } => {
@@ -919,12 +807,7 @@ impl SessionModel {
             UiMethod::SetEditorText { text } => self.composer_seed = Some(text.clone()),
             UiMethod::OpenUrl { url, .. } => effects.push(Effect::OpenUrl(url.clone())),
             UiMethod::Ignored { .. } => {}
-            _ => {
-                if let Some(gate) = gate_of(&request) {
-                    effects.push(Effect::GateRaised(gate));
-                }
-                self.pending_ui.push(request);
-            }
+            _ => self.pending_ui.push(request),
         }
     }
 
@@ -939,8 +822,11 @@ impl SessionModel {
                 let yielded = v.get("yielded").and_then(Value::as_bool).unwrap_or(true);
                 if terminal && yielded {
                     self.running = false;
-                    for entry in &mut self.entries {
-                        if let Entry::Assistant(a) = entry {
+                    // Only entries that still stream are written, so the rest keep their shared copies.
+                    for i in 0..self.entries.len() {
+                        if matches!(self.entries.get(i), Some(Entry::Assistant(a)) if a.streaming)
+                            && let Some(Entry::Assistant(a)) = self.entries.get_mut(i)
+                        {
                             a.streaming = false;
                         }
                     }
@@ -1062,25 +948,39 @@ impl SessionModel {
         blocks
     }
 
+    /// Make sure call `id` is known, taking its name and arguments when given. A call that already has them is
+    /// not written, so a snapshot keeps sharing it.
     fn ensure_tool(&mut self, id: &str, name: Option<&str>, args: Option<&Value>) {
-        let run = self.tools.entry(id.to_owned()).or_insert_with(|| ToolRun {
-            id: id.to_owned(),
-            name: String::new(),
-            args: Value::Null,
-            state: ToolState::Pending,
-            output: String::new(),
-            details: Value::Null,
-        });
-        if let Some(name) = name
-            && !name.is_empty()
-        {
-            run.name = name.to_owned();
+        if !self.tools.contains_key(id) {
+            self.tools.insert(
+                id.to_owned(),
+                ToolRun {
+                    id: id.to_owned(),
+                    name: String::new(),
+                    args: Value::Null,
+                    state: ToolState::Pending,
+                    output: String::new(),
+                    details: Value::Null,
+                },
+            );
         }
-        if let Some(args) = args
-            && !args.is_null()
-            && args.as_object().is_none_or(|o| !o.is_empty())
-        {
-            run.args = args.clone();
+        let name = name.filter(|n| !n.is_empty());
+        let args = args.filter(|a| !a.is_null() && a.as_object().is_none_or(|o| !o.is_empty()));
+        let Some(current) = self.tools.get(id) else {
+            return;
+        };
+        let new_name = name.filter(|n| current.name != *n);
+        let new_args = args.filter(|a| current.args != **a);
+        if new_name.is_none() && new_args.is_none() {
+            return;
+        }
+        if let Some(run) = self.tools.get_mut(id) {
+            if let Some(name) = new_name {
+                run.name = name.to_owned();
+            }
+            if let Some(args) = new_args {
+                run.args = args.clone();
+            }
         }
     }
 
@@ -1088,37 +988,53 @@ impl SessionModel {
         let Some(message) = v.get("message") else {
             return;
         };
-        match s(message, "role") {
-            Some("user") => {
-                let content = &message["content"];
-                self.entries.push(Entry::User {
-                    text: content_text(content),
-                    images: image_count(content),
-                    from_agent: s(message, "attribution") == Some("agent"),
-                });
-            }
-            Some("assistant") => {
-                let blocks = self.blocks_from(&message["content"]);
+        match decode_message(message) {
+            Message::User(entry) => self.entries.push(entry),
+            Message::Assistant(message) => {
                 let id = s(v, "messageId").unwrap_or_default().to_owned();
-                self.message_index.insert(id.clone(), self.entries.len());
-                self.entries.push(Entry::Assistant(AssistantEntry {
-                    message_id: id,
-                    blocks,
-                    streaming: true,
-                    stop_reason: None,
-                    error: None,
-                    model: s(message, "model").map(str::to_owned),
-                }));
+                let entry = self.assistant_entry(message, id.clone(), true);
+                self.message_index.insert(id, self.entries.len());
+                self.entries.push(Entry::Assistant(entry));
             }
-            // Results are shown on their tool card; other roles carry custom messages.
-            Some("toolResult") | None => {}
-            Some(_) => {
-                if message.get("display").and_then(Value::as_bool) != Some(false) {
-                    let text = content_text(&message["content"]);
-                    if !text.is_empty() {
-                        self.notice(Level::Info, text);
-                    }
-                }
+            Message::Custom(text) => self.notice(Level::Info, text),
+            // A result shows on its tool card from `tool_execution_end`; shell runs and summaries arrive live as
+            // command output and compaction events.
+            Message::ToolResult(_) | Message::Bash(_) | Message::Summary(_) | Message::Hidden => {}
+        }
+    }
+
+    /// An assistant message read from `message` (its blocks registering their tool calls).
+    fn assistant_entry(
+        &mut self,
+        message: &Value,
+        message_id: String,
+        streaming: bool,
+    ) -> AssistantEntry {
+        AssistantEntry {
+            blocks: self.blocks_from(&message["content"]),
+            message_id,
+            streaming,
+            stop_reason: s(message, "stopReason").map(StopReason::parse),
+            error: s(message, "errorMessage").map(str::to_owned),
+            model: s(message, "model").map(str::to_owned),
+        }
+    }
+
+    /// Record a tool call's result, live or from history.
+    fn apply_tool_result(&mut self, result: &ToolResult<'_>) {
+        if result.id.is_empty() {
+            return;
+        }
+        self.ensure_tool(result.id, result.name, None);
+        if let Some(run) = self.tools.get_mut(result.id) {
+            run.state = if result.failed {
+                ToolState::Failed
+            } else {
+                ToolState::Done
+            };
+            if let Some((content, details)) = result.result {
+                run.output = content_text(content);
+                run.details = details.cloned().unwrap_or(Value::Null);
             }
         }
     }
@@ -1204,14 +1120,11 @@ impl SessionModel {
     }
 
     fn on_message_end(&mut self, v: &Value) {
-        let Some(message) = v.get("message") else {
+        let Some(Message::Assistant(message)) = v.get("message").map(decode_message) else {
             return;
         };
-        if s(message, "role") != Some("assistant") {
-            return;
-        }
         let id = s(v, "messageId").unwrap_or_default().to_owned();
-        let blocks = self.blocks_from(&message["content"]);
+        let ended = self.assistant_entry(message, id.clone(), false);
         if !self.message_index.contains_key(&id) {
             self.message_index.insert(id.clone(), self.entries.len());
             self.entries.push(Entry::Assistant(AssistantEntry {
@@ -1220,12 +1133,12 @@ impl SessionModel {
             }));
         }
         if let Some(entry) = self.assistant_at(&id) {
-            entry.blocks = blocks;
+            entry.blocks = ended.blocks;
             entry.streaming = false;
-            entry.stop_reason = s(message, "stopReason").map(str::to_owned);
-            entry.error = s(message, "errorMessage").map(str::to_owned);
+            entry.stop_reason = ended.stop_reason;
+            entry.error = ended.error;
             if entry.model.is_none() {
-                entry.model = s(message, "model").map(str::to_owned);
+                entry.model = ended.model;
             }
         }
     }
@@ -1240,29 +1153,111 @@ impl SessionModel {
 
     fn on_tool_update(&mut self, v: &Value) {
         let id = s(v, "toolCallId").unwrap_or_default().to_owned();
-        let result = v.get("partialResult").or_else(|| v.get("result"));
-        if let (Some(run), Some(result)) = (self.tools.get_mut(&id), result) {
-            let text = content_text(&result["content"]);
-            if !text.is_empty() {
-                run.output = text;
-            }
+        let Some(result) = v.get("partialResult").or_else(|| v.get("result")) else {
+            return;
+        };
+        let text = content_text(&result["content"]);
+        if text.is_empty() || self.tools.get(&id).is_none_or(|run| run.output == text) {
+            return;
+        }
+        if let Some(run) = self.tools.get_mut(&id) {
+            run.output = text;
         }
     }
 
     fn on_tool_end(&mut self, v: &Value) {
-        let id = s(v, "toolCallId").unwrap_or_default().to_owned();
-        self.ensure_tool(&id, s(v, "toolName"), None);
-        let failed = v.get("isError").and_then(Value::as_bool).unwrap_or(false);
-        if let Some(run) = self.tools.get_mut(&id) {
-            run.state = if failed {
-                ToolState::Failed
-            } else {
-                ToolState::Done
-            };
-            if let Some(result) = v.get("result") {
-                run.output = content_text(&result["content"]);
-                run.details = result.get("details").cloned().unwrap_or(Value::Null);
+        self.apply_tool_result(&ToolResult::from_event(v));
+    }
+}
+
+/// One message as omp sends it, decoded the same way from a live `message_start` and from a history page.
+enum Message<'a> {
+    /// What the user (or an agent) said.
+    User(Entry),
+    /// What the model said; its content is read into blocks by [`SessionModel::assistant_entry`].
+    Assistant(&'a Value),
+    /// A tool's result.
+    ToolResult(ToolResult<'a>),
+    /// A shell command run with `!`, and its output.
+    Bash(String),
+    /// A compaction or branch summary.
+    Summary(String),
+    /// Another role's text, such as an extension's custom message.
+    Custom(String),
+    /// Nothing to show.
+    Hidden,
+}
+
+fn decode_message(message: &Value) -> Message<'_> {
+    match s(message, "role") {
+        Some("user") => {
+            let content = &message["content"];
+            Message::User(Entry::User {
+                text: content_text(content),
+                images: image_count(content),
+                from_agent: s(message, "attribution") == Some("agent"),
+            })
+        }
+        Some("assistant") => Message::Assistant(message),
+        Some("toolResult") => Message::ToolResult(ToolResult::from_message(message)),
+        Some("bashExecution") => {
+            let cmd = s(message, "command").unwrap_or_default();
+            let out = s(message, "output").unwrap_or_default();
+            match (cmd.is_empty(), out.is_empty()) {
+                (false, false) => Message::Bash(format!("$ {cmd}\n{out}")),
+                (false, true) => Message::Bash(format!("$ {cmd}")),
+                (true, false) => Message::Bash(out.to_owned()),
+                (true, true) => Message::Hidden,
             }
+        }
+        Some("compactionSummary" | "branchSummary") => s(message, "summary")
+            .filter(|t| !t.trim().is_empty())
+            .map_or(Message::Hidden, |t| Message::Summary(t.to_owned())),
+        Some(_) if message.get("display").and_then(Value::as_bool) != Some(false) => {
+            let text = content_text(&message["content"]);
+            if text.is_empty() {
+                Message::Hidden
+            } else {
+                Message::Custom(text)
+            }
+        }
+        Some(_) | None => Message::Hidden,
+    }
+}
+
+/// A tool call's result, from a `toolResult` message or a `tool_execution_end` event.
+struct ToolResult<'a> {
+    id: &'a str,
+    name: Option<&'a str>,
+    failed: bool,
+    /// The result's `content` and `details`, when it carried a result.
+    result: Option<(&'a Value, Option<&'a Value>)>,
+}
+
+impl<'a> ToolResult<'a> {
+    fn from_message(message: &'a Value) -> Self {
+        ToolResult {
+            id: s(message, "toolCallId").unwrap_or_default(),
+            name: s(message, "toolName"),
+            failed: message
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            result: Some((&message["content"], message.get("details"))),
+        }
+    }
+
+    fn from_event(event: &'a Value) -> Self {
+        ToolResult {
+            id: s(event, "toolCallId").unwrap_or_default(),
+            name: s(event, "toolName"),
+            failed: event
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            result: event
+                .get("result")
+                .map(|r| (&r["content"], r.get("details"))),
         }
     }
 }
@@ -1294,32 +1289,6 @@ fn append_delta(blocks: &mut Vec<Block>, index: usize, delta: &str, thinking: bo
     }
 }
 
-fn gate_of(request: &UiRequest) -> Option<Gate> {
-    let (kind, title) = match &request.method {
-        UiMethod::Select { title, .. } => match request.approval() {
-            Some(a) => (
-                GateKind::Approval {
-                    tool: a.tool.clone(),
-                    detail: a.detail,
-                },
-                format!("Allow {}?", a.tool),
-            ),
-            None => (GateKind::Select, title.clone()),
-        },
-        UiMethod::Confirm { title, .. } => (GateKind::Confirm, title.clone()),
-        UiMethod::Input { title, .. } => (GateKind::Input, title.clone()),
-        UiMethod::Editor { title, .. } => (GateKind::Editor, title.clone()),
-        UiMethod::Form { .. } => (GateKind::Form, "The agent asks a question".to_owned()),
-        UiMethod::Ask { .. } => (GateKind::Ask, "The agent asks questions".to_owned()),
-        _ => return None,
-    };
-    Some(Gate {
-        request_id: request.id.clone(),
-        kind,
-        title,
-    })
-}
-
 fn todo_phase(v: &Value) -> TodoPhase {
     TodoPhase {
         name: s(v, "name").unwrap_or_default().to_owned(),
@@ -1330,7 +1299,7 @@ fn todo_phase(v: &Value) -> TodoPhase {
                 a.iter()
                     .map(|t| Todo {
                         content: s(t, "content").unwrap_or_default().to_owned(),
-                        status: s(t, "status").unwrap_or("pending").to_owned(),
+                        status: TodoStatus::parse(s(t, "status").unwrap_or("pending")),
                     })
                     .collect()
             })
@@ -1354,12 +1323,12 @@ fn btw_record(v: &Value) -> Option<BtwRecord> {
         id: s(v, "id")?.to_owned(),
         question: s(v, "question").unwrap_or_default().to_owned(),
         answer: s(v, "answer").unwrap_or_default().to_owned(),
-        status: s(v, "status").unwrap_or_default().to_owned(),
+        status: BtwStatus::parse(s(v, "status").unwrap_or_default()),
     })
 }
 
 /// `text` without terminal colour and cursor codes: slash-command output arrives dressed for a terminal.
-pub fn strip_ansi(text: &str) -> String {
+fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1576,6 +1545,62 @@ mod ansi_tests {
             }
         })));
         assert!(model.entries.is_empty());
+    }
+
+    #[test]
+    fn live_frames_and_a_history_page_decode_messages_the_same_way() {
+        let user = json!({
+            "role": "user",
+            "content": [{"type": "text", "text": "hi"}, {"type": "image"}],
+            "attribution": "agent"
+        });
+        let assistant = json!({
+            "role": "assistant",
+            "id": "m1",
+            "model": "m",
+            "stopReason": "toolUse",
+            "content": [
+                {"type": "text", "text": "ok"},
+                {"type": "toolCall", "id": "t1", "name": "read", "arguments": {"path": "a"}}
+            ]
+        });
+        let output = json!([{"type": "text", "text": "nope"}]);
+        let result = json!({
+            "role": "toolResult", "toolCallId": "t1", "toolName": "read", "isError": true,
+            "content": output, "details": {"x": 1}
+        });
+        let custom = json!({"role": "custom", "content": "from an extension"});
+
+        let mut live = SessionModel::new();
+        for frame in [
+            json!({"type": "message_start", "message": user}),
+            json!({"type": "message_start", "messageId": "m1", "message": assistant}),
+            json!({"type": "message_end", "messageId": "m1", "message": assistant}),
+            json!({
+                "type": "tool_execution_end", "toolCallId": "t1", "toolName": "read", "isError": true,
+                "result": {"content": output, "details": {"x": 1}}
+            }),
+            json!({"type": "message_start", "message": custom}),
+        ] {
+            live.apply(Frame::parse(frame));
+        }
+
+        let mut history = SessionModel::new();
+        history.apply(Frame::parse(json!({
+            "type": "response",
+            "command": "get_messages_page",
+            "success": true,
+            "data": {"messages": [user, assistant, result, custom]}
+        })));
+
+        assert_eq!(live.entries.len(), 3);
+        assert_eq!(live.entries, history.entries);
+        assert_eq!(live.tools, history.tools);
+        assert_eq!(history.tools["t1"].state, ToolState::Failed);
+        assert!(matches!(
+            &history.entries[1],
+            Entry::Assistant(a) if a.stop_reason == Some(super::StopReason::ToolUse)
+        ));
     }
 
     #[test]

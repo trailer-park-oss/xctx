@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::size::TermSize;
 use crate::snapshot::Rgb;
 
 /// Everything needed to start a [`crate::TerminalSession`].
@@ -22,14 +23,9 @@ pub struct TerminalConfig {
     pub cwd: Option<PathBuf>,
     /// Environment variables set for the child on top of the inherited environment.
     pub env: BTreeMap<String, String>,
-    /// Initial width in cells. Values below 2 are raised to 2.
-    pub cols: u16,
-    /// Initial height in cells. Values below 1 are raised to 1.
-    pub rows: u16,
-    /// Initial cell width in pixels, reported to programs that ask for the window size.
-    pub cell_width: u16,
-    /// Initial cell height in pixels, reported to programs that ask for the window size.
-    pub cell_height: u16,
+    /// Initial size: cells, and the pixel size of a cell reported to programs that ask for
+    /// the window size.
+    pub size: TermSize,
     /// Lines of scrollback kept above the screen.
     pub scrollback_lines: usize,
     /// Default foreground, reported to programs that query it (OSC 10).
@@ -56,10 +52,7 @@ impl TerminalConfig {
             args: Vec::new(),
             cwd: None,
             env,
-            cols: 80,
-            rows: 24,
-            cell_width: 8,
-            cell_height: 16,
+            size: TermSize::new(80, 24, 8, 16),
             scrollback_lines: Self::DEFAULT_SCROLLBACK_LINES,
             default_foreground: Rgb::new(0xd8, 0xd8, 0xd8),
             default_background: Rgb::new(0x18, 0x18, 0x18),
@@ -97,10 +90,10 @@ impl TerminalConfig {
         self
     }
 
-    /// Sets the initial size in cells.
+    /// Sets the initial size in cells, keeping the cell size. Columns below
+    /// [`TermSize::MIN_COLS`] and rows below [`TermSize::MIN_ROWS`] are raised to those.
     pub fn size(mut self, cols: u16, rows: u16) -> Self {
-        self.cols = cols;
-        self.rows = rows;
+        self.size = self.size.with_grid(cols, rows);
         self
     }
 
@@ -136,7 +129,7 @@ mod tests {
             config.env.get("COLORTERM").map(String::as_str),
             Some("truecolor")
         );
-        assert_eq!((config.cols, config.rows), (80, 24));
+        assert_eq!(config.size, TermSize::new(80, 24, 8, 16));
     }
 
     #[test]
@@ -157,7 +150,7 @@ mod tests {
         assert_eq!(config.args, vec!["-c", "true"]);
         assert_eq!(config.cwd, Some(PathBuf::from("/tmp")));
         assert_eq!(config.env.get("TERM").map(String::as_str), Some("dumb"));
-        assert_eq!((config.cols, config.rows), (100, 30));
+        assert_eq!((config.size.cols(), config.size.rows()), (100, 30));
         assert_eq!(config.scrollback_lines, 5);
     }
 }

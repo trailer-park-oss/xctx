@@ -1,49 +1,17 @@
 [tools]
+"github:can1357/oh-my-pi" = "19.1.1"
 rust = { version = "1.100.0", components = ["rustfmt", "clippy"] }
 
 [tasks.dev]
-description = "Run the xctx app in debug mode (xctx-ctl is built next to it for its panes)"
-env = { XCTX_CONTROL_SOCKET = "" }
-run = ["cargo build -q -p xctx-control --bin xctx-ctl", "cargo run -p xctx"]
-
-[tasks.dev-dictation]
-description = "Run a debug app bundle with opt-in offline dictation"
-depends = ["speech-worker"]
-run = '''
-set -eu
-worker="$PWD/target/release/xctx-speech-worker"
-export XCTX_SPEECH_WORKER_URL="file://$worker"
-digest="$(shasum -a 256 "$worker")"
-export XCTX_SPEECH_WORKER_SHA256="${digest%% *}"
-export XCTX_SPEECH_WORKER_BYTES="$(stat -f %z "$worker")"
-cargo build --locked -p xctx -p xctx-control --bins
-XCTX_SIGN_IDENTITY=- sh mise-tasks/bundle --dev
-/usr/bin/codesign --verify --strict target/debug/xctx-dev.app
-exec /usr/bin/open -n -W \
-    --env "XCTX_DATA_DIR=${XCTX_DATA_DIR:-$PWD/target/dictation-dev-data}" \
-    --env XCTX_CONTROL_SOCKET= target/debug/xctx-dev.app
-'''
-
-[tasks.ctl]
-description = "Run xctx-ctl against the running xctx window (arguments are passed through)"
-run = "cargo run -q -p xctx-control --bin xctx-ctl --"
+description = "Run the xctx app in debug mode"
+run = "cargo run -p xctx"
 
 [tasks.build]
-description = "Build the xctx app and xctx-ctl in release mode"
-run = "cargo build -p xctx -p xctx-control --bins --release"
-
-[tasks.speech-worker]
-description = "Build the optional offline dictation worker (not included in xctx.app)"
-tools = { cmake = "3.31" }
-run = "cargo build --locked -p xctx-speech-worker --release"
-
-[tasks.gallery]
-description = "Run the xctx-ui component gallery"
-run = "cargo run -p xctx-ui --bin gallery"
+description = "Build the xctx app in release mode"
+run = "cargo build -p xctx --release"
 
 [tasks.test]
 description = "Run tests across the workspace"
-tools = { cmake = "3.31" }
 run = "cargo test --workspace"
 
 [tasks.fmt]
@@ -56,7 +24,6 @@ run = "cargo fmt --all -- --check"
 
 [tasks.lint]
 description = "Run Clippy across the workspace and all targets"
-tools = { cmake = "3.31" }
 run = "cargo clippy --workspace --all-targets -- -D warnings"
 
 [tasks.ci]

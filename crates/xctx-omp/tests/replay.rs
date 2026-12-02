@@ -3,7 +3,7 @@
 
 mod common;
 
-use xctx_omp::{Block, Effect, Entry, GateKind, Phase, SessionModel, ToolState};
+use xctx_omp::{Block, Entry, Phase, SessionModel, ToolState};
 
 fn assistant_text(model: &SessionModel) -> String {
     model
@@ -24,7 +24,7 @@ fn assistant_text(model: &SessionModel) -> String {
 
 #[test]
 fn a_plain_turn_streams_into_one_assistant_entry_with_its_tool() {
-    let (m, effects) = common::replay("plain");
+    let (m, _) = common::replay("plain");
     assert_eq!(m.phase(), Phase::Idle);
     assert!(m.settled);
     assert_eq!(assistant_text(&m), "hello from a.txt");
@@ -46,7 +46,6 @@ fn a_plain_turn_streams_into_one_assistant_entry_with_its_tool() {
     );
 
     assert!(m.session.id.is_some() && m.session.file.is_some());
-    assert!(effects.iter().any(|e| matches!(e, Effect::SessionBound(_))));
     assert_eq!(m.model.as_ref().map(|x| x.id.as_str()), Some("auto-smart"));
     assert!(m.context.is_some());
     assert!(m.stats.tokens > 0 && m.stats.tool_calls == 1);
@@ -54,44 +53,22 @@ fn a_plain_turn_streams_into_one_assistant_entry_with_its_tool() {
 }
 
 #[test]
-fn the_phase_goes_running_then_idle_around_a_turn() {
-    let (_, effects) = common::replay("plain");
-    let phases: Vec<Phase> = effects
-        .iter()
-        .filter_map(|e| match e {
-            Effect::PhaseChanged(p) => Some(*p),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(phases, [Phase::Running, Phase::Idle]);
-}
-
-#[test]
 fn a_tool_approval_is_a_gate_and_needs_you_until_answered() {
-    let (mut m, effects) = common::replay("permission");
-    let gate = effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::GateRaised(g) => Some(g.clone()),
-            _ => None,
-        })
-        .expect("gate");
+    let (mut m, _) = common::replay("permission");
+    let request = m.next_gate().expect("gate");
+    let id = request.id.clone();
+    let approval = request.approval().expect("an approval");
     assert_eq!(
-        gate.kind,
-        GateKind::Approval {
-            tool: "bash".into(),
-            detail: "Command: echo hi".into()
-        }
+        (approval.tool.as_str(), approval.detail.as_str()),
+        ("bash", "Command: echo hi")
     );
     // The fixture answered "cancel" (a deny), but the model is only told about what omp said.
     assert_eq!(m.phase(), Phase::NeedsYou);
-    let cleared = m.resolve_ui(&gate.request_id);
-    assert!(cleared.contains(&Effect::GateCleared(gate.request_id.clone())));
-    assert!(cleared.contains(&Effect::PhaseChanged(Phase::Idle)));
-    assert!(
-        m.resolve_ui(&gate.request_id).is_empty(),
-        "answering twice does nothing"
-    );
+    m.resolve_ui(&id);
+    assert_eq!(m.phase(), Phase::Idle);
+    assert!(m.next_gate().is_none());
+    m.resolve_ui(&id);
+    assert_eq!(m.phase(), Phase::Idle, "answering twice does nothing");
 
     let tool = m.tools.values().next().expect("tool");
     assert_eq!(tool.name, "bash");
@@ -104,15 +81,7 @@ fn a_tool_approval_is_a_gate_and_needs_you_until_answered() {
 
 #[test]
 fn an_ask_form_is_a_form_gate_whose_html_parses() {
-    let (m, effects) = common::replay("ask");
-    let gate = effects
-        .iter()
-        .find_map(|e| match e {
-            Effect::GateRaised(g) => Some(g),
-            _ => None,
-        })
-        .expect("gate");
-    assert_eq!(gate.kind, GateKind::Form);
+    let (m, _) = common::replay("ask");
     let request = m.next_gate().expect("pending");
     let html = request.html().expect("form html");
     let form = xctx_omp::form::Form::parse(html);

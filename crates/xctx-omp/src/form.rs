@@ -1068,6 +1068,135 @@ mod tests {
         assert_eq!(data.get("code"), Some(&json!("AB1")));
     }
 
+    const TEXT_FORM: &str = r#"<form>
+        <label>Name <input name="n" required minlength="3" maxlength="5"></label>
+        <label>Age <input type="number" name="age" min="1" max="120"></label>
+        <label>Code <input name="code" pattern="[A-Z]{2}[0-9]"></label>
+        <label>Mail <input type="email" name="mail"></label>
+        <label>Site <input type="url" name="site"></label>
+        </form>"#;
+
+    fn text(pairs: &[(&str, &str)]) -> Answers {
+        let mut a = Answers::default();
+        for (k, v) in pairs {
+            a.text.insert((*k).into(), (*v).into());
+        }
+        a
+    }
+
+    fn chosen(name: &str, values: &[&str]) -> Answers {
+        let mut a = Answers::default();
+        a.chosen.insert(
+            name.into(),
+            values.iter().map(|v| (*v).to_string()).collect(),
+        );
+        a
+    }
+
+    /// The names of the fields an answer is refused for.
+    fn refused(form: &Form, answers: &Answers) -> Vec<String> {
+        form.answer(answers)
+            .unwrap_err()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    }
+
+    #[test]
+    fn text_rules_refuse_blank_length_number_pattern_email_and_url() {
+        let form = Form::parse(TEXT_FORM);
+        assert_eq!(refused(&form, &text(&[("n", "   ")])), ["n"], "blank");
+        assert_eq!(refused(&form, &text(&[("n", "abcdef")])), ["n"], "too long");
+        for age in ["0", "121", "old", "NaN"] {
+            assert_eq!(
+                refused(&form, &text(&[("n", "abc"), ("age", age)])),
+                ["age"],
+                "{age}"
+            );
+        }
+        assert_eq!(
+            refused(&form, &text(&[("n", "abc"), ("code", "ab1")])),
+            ["code"],
+            "the pattern is case-sensitive"
+        );
+        assert_eq!(
+            refused(
+                &form,
+                &text(&[("n", "abc"), ("mail", "nope"), ("site", "not a url")])
+            ),
+            ["mail", "site"]
+        );
+        let all = text(&[("n", "a"), ("age", "500"), ("code", "x"), ("mail", "y")]);
+        assert_eq!(refused(&form, &all), ["n", "age", "code", "mail"]);
+    }
+
+    #[test]
+    fn a_valid_text_form_gives_the_values_omp_expects() {
+        let form = Form::parse(TEXT_FORM);
+        let good = text(&[
+            ("n", "abcd"),
+            ("age", "42"),
+            ("code", "AB1"),
+            ("mail", "me@example.com"),
+            ("site", "https://example.com"),
+        ]);
+        assert_eq!(
+            Value::Object(form.answer(&good).unwrap()),
+            json!({"n": "abcd", "age": 42, "code": "AB1", "mail": "me@example.com", "site": "https://example.com"})
+        );
+    }
+
+    #[test]
+    fn radio_rules_required_options_only_and_other() {
+        let form = Form::parse(
+            r#"<form><fieldset><legend>Pick</legend>
+            <label><input type="radio" name="c" value="a" required> A</label>
+            <label><input type="radio" name="c" value="b"> B</label>
+            <label><input type="radio" name="c" value="z" disabled> Z</label></fieldset></form>"#,
+        );
+        assert_eq!(refused(&form, &Answers::default()), ["c"], "required");
+        assert_eq!(refused(&form, &chosen("c", &["q"])), ["c"], "not an option");
+        assert_eq!(
+            refused(&form, &chosen("c", &["z"])),
+            ["c"],
+            "disabled option"
+        );
+        let mut duplicate = Answers::default();
+        duplicate.other.insert("c".into(), "a".into());
+        assert_eq!(
+            refused(&form, &duplicate),
+            ["c"],
+            "Other that repeats an option"
+        );
+    }
+
+    #[test]
+    fn other_text_is_refused_when_the_form_has_its_own_other_option() {
+        let form = Form::parse(
+            r#"<form><fieldset><legend>Pick</legend>
+            <label><input type="radio" name="c" value="a"> A</label>
+            <label><input type="radio" name="c" value="other"> Other</label></fieldset></form>"#,
+        );
+        let mut typed = Answers::default();
+        typed.other.insert("c".into(), "green".into());
+        assert_eq!(refused(&form, &typed), ["c"]);
+    }
+
+    #[test]
+    fn a_required_checkbox_group_needs_a_tick_from_its_options() {
+        let form = Form::parse(
+            r#"<form><fieldset><legend>Pick</legend>
+            <label><input type="checkbox" name="t" value="a" required> A</label>
+            <label><input type="checkbox" name="t" value="b"> B</label></fieldset></form>"#,
+        );
+        assert_eq!(refused(&form, &Answers::default()), ["t"]);
+        assert_eq!(refused(&form, &chosen("t", &["nope"])), ["t"]);
+        assert_eq!(
+            form.answer(&chosen("t", &["a", "b"])).unwrap().get("t"),
+            Some(&json!(["a", "b"]))
+        );
+    }
+
     #[test]
     fn a_blank_optional_number_is_left_out() {
         let form = Form::parse(r#"<form><input type="number" name="n"></form>"#);

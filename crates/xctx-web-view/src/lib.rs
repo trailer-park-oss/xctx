@@ -1,68 +1,45 @@
-//! A live `WKWebView` inside a GPUI window: the browser plugin's pane shows it, the user browses in it, and
-//! the agents' `page.*` tools drive the same view, so the user watches them work.
+//! A live `WKWebView` inside a GPUI window: the browser pane shows it and the user browses in it.
 //!
 //! The view is a subview of GPUI's native `NSView` ([`WindowHost`]), so it draws above GPUI's Metal layer: the
 //! app places it over the pane every frame it draws the pane ([`WebView::place`]) and hides it on every frame it
 //! does not ([`WebView::end_frame`]). Web Inspector is on (right-click → Inspect Element, macOS 13.3 and
-//! later). Each view has its own non-persistent website data store, so spaces share no cookies and nothing is
-//! kept on disk.
+//! later). Each view has its own non-persistent website data store, so nothing is kept on disk.
 //!
 //! A navigation delegate lets the user go to any web page ([`xctx_browser::user_may_open`]; other schemes are
-//! refused, and why is kept as the view's error) and records the main document's failed loads. A script
-//! added at document start ([`xctx_browser::capture_script`]) reports the console, uncaught errors and failed
-//! requests to a script message handler, kept in a bounded [`PageLog`]. The agents' URL policy is not
-//! enforced here: the app checks it before every tool reads or acts on the page.
-//!
-//! Everything runs on the main thread, and nothing blocks: [`WebView::evaluate`], [`WebView::snapshot`] and
-//! [`WebView::next_settle`] return futures that WebKit's completion handlers resolve, for the GPUI foreground
-//! executor to await (with a timeout of the caller's choosing). Changes the pane should redraw for are
-//! signalled on the [`Changes`] receiver made with the view.
+//! refused, and why is kept as the view's error) and records why a load failed. Everything runs on the main
+//! thread and nothing blocks. Changes the pane should redraw for are signalled on the [`Changes`] receiver made
+//! with the view.
 
 #![warn(missing_docs)]
 
 mod geometry;
 
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 use std::ptr::NonNull;
 use std::rc::Rc;
 
 use block2::{DynBlock, RcBlock};
-use futures::channel::{mpsc, oneshot};
+use futures::channel::mpsc;
 use gpui::{Bounds, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSImage, NSView,
-};
-use objc2_foundation::{
-    NSDictionary, NSError, NSHTTPURLResponse, NSPoint, NSRect, NSSize, NSString, NSURL,
-    NSURLRequest,
-};
+use objc2_app_kit::{NSEvent, NSEventMask, NSView};
+use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{
-    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
-    WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use serde_json::Value;
-use xctx_browser::{
-    BrowserError, ConsoleEntry, MESSAGE_HANDLER, NetworkError, PageLog, Result, capture_script,
-    evaluation_script, parse_evaluation, parse_message, user_may_open,
-};
+use xctx_browser::{BrowserError, Result, user_may_open};
 
-pub use geometry::{Frame, host_frame};
-
-/// The tallest full-page screenshot, in points; a longer page is cut there.
-pub const MAX_FULL_PAGE_HEIGHT: f64 = 16_384.0;
+use geometry::{Frame, host_frame};
 
 /// `NSURLErrorCancelled`: a load stopped because another one replaced it.
 const URL_ERROR_CANCELLED: isize = -999;
 
 /// A signal, sent (coalesced) whenever what a view shows changed: a load started, committed, finished or
-/// failed, or the page reported to its console. Redraw the pane when one arrives.
+/// failed. Redraw the pane when one arrives.
 pub type Changes = mpsc::Receiver<()>;
 
 /// GPUI's native view of a window, which the browser views are added to. Keep one per window; it is cheap to
@@ -116,18 +93,10 @@ pub struct PageStatus {
     pub error: Option<String>,
 }
 
-/// How a load ended: `Ok` once it finished, or why it failed.
-pub type LoadOutcome = std::result::Result<(), String>;
-
 /// What the delegate keeps, shared with the view.
 struct State {
-    log: PageLog,
-    /// The main document's failed status, recorded once its document commits.
-    document_error: Option<NetworkError>,
+    /// Why the last load failed or was refused, until the next one starts.
     error: Option<String>,
-    /// A local directory this view may read. Only document previews set it; browser views leave it unset.
-    local_root: Option<String>,
-    settle_waiters: Vec<oneshot::Sender<LoadOutcome>>,
     changes: mpsc::Sender<()>,
 }
 
@@ -135,13 +104,6 @@ impl State {
     fn changed(&mut self) {
         // A full channel already holds a signal: the receiver redraws once for both.
         let _ = self.changes.try_send(());
-    }
-
-    fn settle(&mut self, outcome: LoadOutcome) {
-        for waiter in self.settle_waiters.drain(..) {
-            let _ = waiter.send(outcome.clone());
-        }
-        self.changed();
     }
 }
 
@@ -176,16 +138,7 @@ define_class!(
                 decision.call((WKNavigationActionPolicy::Allow,));
                 return;
             }
-            let local_allowed = self
-                .ivars()
-                .state
-                .borrow()
-                .local_root
-                .as_ref()
-                .is_some_and(|root| url == root.trim_end_matches('/') || url.starts_with(root));
-            if let Err(why) = user_may_open(&url)
-                && !local_allowed
-            {
+            if let Err(why) = user_may_open(&url) {
                 let mut state = self.ivars().state.borrow_mut();
                 state.error = Some(format!("{url} was not opened: {why}"));
                 state.changed();
@@ -202,53 +155,21 @@ define_class!(
             decision.call((WKNavigationActionPolicy::Allow,));
         }
 
-        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
-        fn decide_response(
-            &self,
-            _web_view: &WKWebView,
-            navigation: &WKNavigationResponse,
-            decision: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
-        ) {
-            // SAFETY: plain property reads of the response WebKit passed in.
-            let (main, response) = unsafe { (navigation.isForMainFrame(), navigation.response()) };
-            if main && let Ok(http) = response.downcast::<NSHTTPURLResponse>() {
-                let status = http.statusCode();
-                if status >= 400 {
-                    let url = http.URL().map(|u| url_string(&u)).unwrap_or_default();
-                    let reason = NSHTTPURLResponse::localizedStringForStatusCode(status);
-                    self.ivars().state.borrow_mut().document_error = Some(NetworkError {
-                        url,
-                        status: u16::try_from(status).ok(),
-                        reason: reason.to_string(),
-                        resource_type: Some("document".to_owned()),
-                    });
-                }
-            }
-            decision.call((WKNavigationResponsePolicy::Allow,));
-        }
-
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             let mut state = self.ivars().state.borrow_mut();
             state.error = None;
-            state.document_error = None;
             state.changed();
         }
 
         #[unsafe(method(webView:didCommitNavigation:))]
         fn did_commit(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            let mut state = self.ivars().state.borrow_mut();
-            // A new document: what the old one logged is not this page's.
-            state.log.clear();
-            if let Some(error) = state.document_error.take() {
-                state.log.network.push(error);
-            }
-            state.changed();
+            self.ivars().state.borrow_mut().changed();
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
-            self.ivars().state.borrow_mut().settle(Ok(()));
+            self.ivars().state.borrow_mut().changed();
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -258,7 +179,7 @@ define_class!(
             _navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.failed(web_view, error, true);
+            self.failed(web_view, error);
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
@@ -268,31 +189,14 @@ define_class!(
             _navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            self.failed(web_view, error, false);
+            self.failed(web_view, error);
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn did_terminate(&self, _web_view: &WKWebView) {
-            let why = "the page's process stopped; reload it".to_owned();
             let mut state = self.ivars().state.borrow_mut();
-            state.error = Some(why.clone());
-            state.settle(Err(why));
-        }
-    }
-
-    unsafe impl WKScriptMessageHandler for Delegate {
-        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
-        fn did_receive(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
-            // SAFETY: reading the body of the message WebKit passed in.
-            let body = unsafe { message.body() };
-            let Some(text) = body.downcast_ref::<NSString>() else {
-                return;
-            };
-            if let Some(parsed) = parse_message(&text.to_string()) {
-                let mut state = self.ivars().state.borrow_mut();
-                state.log.record(parsed);
-                state.changed();
-            }
+            state.error = Some("the page's process stopped; reload it".to_owned());
+            state.changed();
         }
     }
 );
@@ -304,13 +208,13 @@ impl Delegate {
         unsafe { msg_send![super(this), init] }
     }
 
-    fn failed(&self, web_view: &WKWebView, error: &NSError, provisional: bool) {
+    fn failed(&self, web_view: &WKWebView, error: &NSError) {
         let mut state = self.ivars().state.borrow_mut();
         if error.code() == URL_ERROR_CANCELLED && error.domain().to_string() == "NSURLErrorDomain" {
             // Replaced by another load (a redirect by script, a click, Stop): wait for that one.
             // SAFETY: a property read on the main thread.
             if !unsafe { web_view.isLoading() } {
-                state.settle(Err("the load was stopped".to_owned()));
+                state.changed();
             }
             return;
         }
@@ -321,18 +225,8 @@ impl Delegate {
             })
             .unwrap_or_default();
         let reason = error.localizedDescription().to_string();
-        if provisional {
-            // The new page did not load (the old one stays): record it as a failed request of the view.
-            state.log.network.push(NetworkError {
-                url: url.clone(),
-                status: None,
-                reason: reason.clone(),
-                resource_type: Some("document".to_owned()),
-            });
-        }
-        let why = BrowserError::Navigation { url, reason }.to_string();
-        state.error = Some(why.clone());
-        state.settle(Err(why));
+        state.error = Some(BrowserError::Navigation { url, reason }.to_string());
+        state.changed();
     }
 }
 
@@ -360,18 +254,18 @@ fn failing_url(error: &NSError) -> Option<String> {
 }
 
 struct Inner {
-    mtm: MainThreadMarker,
     view: Retained<WKWebView>,
     host: Retained<NSView>,
     /// WebKit holds its navigation delegate weakly: this keeps it alive for as long as the view.
     _delegate: Retained<Delegate>,
-    controller: Retained<WKUserContentController>,
     state: Rc<RefCell<State>>,
     monitor: RefCell<Option<Retained<AnyObject>>>,
     closed: Cell<bool>,
     hidden: Cell<bool>,
     drawn: Cell<bool>,
     frame: Cell<Option<Frame>>,
+    /// Whether the user's last click in the window landed on the page (shared with the focus monitor).
+    clicked_inside: Rc<Cell<bool>>,
 }
 
 impl Drop for Inner {
@@ -394,14 +288,8 @@ impl Inner {
         unsafe {
             self.view.stopLoading();
             self.view.setNavigationDelegate(None);
-            self.controller
-                .removeScriptMessageHandlerForName(&NSString::from_str(MESSAGE_HANDLER));
-            self.controller.removeAllUserScripts();
         }
         self.view.removeFromSuperview();
-        self.state
-            .borrow_mut()
-            .settle(Err("the browser was closed".to_owned()));
     }
 
     /// Hand the keyboard back to GPUI's view if the web view has it.
@@ -437,36 +325,20 @@ impl std::fmt::Debug for WebView {
 
 impl WebView {
     /// A new view in `host`'s window, hidden until it is placed, with Web Inspector on, its own
-    /// non-persistent data store, the capture script and the navigation delegate. Returns the view and the
+    /// non-persistent data store and the navigation delegate. Returns the view and the
     /// receiver of its [`Changes`].
     pub fn new(host: &WindowHost) -> Result<(WebView, Changes)> {
         let mtm = host.mtm;
         let (changes, receiver) = mpsc::channel(0);
         let state = Rc::new(RefCell::new(State {
-            log: PageLog::default(),
-            document_error: None,
             error: None,
-            local_root: None,
-            settle_waiters: Vec::new(),
             changes,
         }));
         let delegate = Delegate::new(mtm, Rc::clone(&state));
         // SAFETY: WebKit and AppKit calls on the main thread (`mtm`), with objects made here.
-        let (view, controller) = unsafe {
+        let view = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
             configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
-            let controller = configuration.userContentController();
-            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm),
-                &NSString::from_str(&capture_script()),
-                WKUserScriptInjectionTime::AtDocumentStart,
-                true,
-            );
-            controller.addUserScript(&script);
-            controller.addScriptMessageHandler_name(
-                ProtocolObject::from_ref(&*delegate),
-                &NSString::from_str(MESSAGE_HANDLER),
-            );
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
             let view = WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),
@@ -479,29 +351,28 @@ impl WebView {
             if view.respondsToSelector(sel!(setInspectable:)) {
                 view.setInspectable(true);
             }
-            (view, controller)
+            view
         };
         view.setHidden(true);
         host.view.addSubview(&view);
         let inner = Rc::new(Inner {
-            mtm,
             view,
             host: host.view.clone(),
             _delegate: delegate,
-            controller,
             state,
             monitor: RefCell::new(None),
             closed: Cell::new(false),
             hidden: Cell::new(true),
             drawn: Cell::new(false),
             frame: Cell::new(None),
+            clicked_inside: Rc::new(Cell::new(false)),
         });
         *inner.monitor.borrow_mut() = focus_monitor(&inner);
         Ok((WebView { inner }, receiver))
     }
 
     /// Whether the view was closed.
-    pub fn is_closed(&self) -> bool {
+    fn is_closed(&self) -> bool {
         self.inner.closed.get()
     }
 
@@ -530,7 +401,7 @@ impl WebView {
     }
 
     /// Moves the view over `bounds`, given in GPUI window coordinates (logical pixels, top-left origin).
-    pub fn set_frame(&self, bounds: Bounds<Pixels>) {
+    fn set_frame(&self, bounds: Bounds<Pixels>) {
         let host = &self.inner.host;
         let wanted = host_frame(
             Frame {
@@ -553,7 +424,7 @@ impl WebView {
     }
 
     /// Shows or hides the view. Hiding it hands the keyboard back to GPUI if the page had it.
-    pub fn set_hidden(&self, hidden: bool) {
+    fn set_hidden(&self, hidden: bool) {
         if self.is_closed() || self.inner.hidden.get() == hidden {
             return;
         }
@@ -564,13 +435,23 @@ impl WebView {
         self.inner.view.setHidden(hidden);
     }
 
-    /// Whether the view is hidden.
-    pub fn is_hidden(&self) -> bool {
-        self.inner.hidden.get()
+    /// Hands the keyboard back to GPUI if the page has it, such as after a page focused one of its own inputs
+    /// while it loaded. Does nothing when the page does not have the keyboard.
+    pub fn release_focus(&self) {
+        if !self.is_closed() {
+            self.inner.release_focus();
+        }
+    }
+
+    /// Whether the user's last click in the window landed on this page, so the page should have the keyboard.
+    /// A page that focuses its own input without a click (an autofocused search box) should not keep it: hand it
+    /// back with [`WebView::release_focus`].
+    pub fn user_clicked_inside(&self) -> bool {
+        self.inner.clicked_inside.get()
     }
 
     /// Starts loading `url`. Fails for a URL that is not valid or that the user's browsing may not open
-    /// ([`xctx_browser::user_may_open`]); the agents' policy is the caller's to check.
+    /// ([`xctx_browser::user_may_open`]).
     pub fn load(&self, url: &str) -> Result<()> {
         self.check_open()?;
         user_may_open(url)?;
@@ -582,43 +463,6 @@ impl WebView {
         let request = NSURLRequest::requestWithURL(&ns_url);
         // SAFETY: a WebKit call on the main thread.
         let _ = unsafe { self.inner.view.loadRequest(&request) };
-        Ok(())
-    }
-
-    /// Load local `file`, allowing WebKit to read only `root` and its descendants. This is for document previews,
-    /// not browsing: both paths are canonicalized and a file outside `root` is refused.
-    pub fn load_local_file(&self, file: &Path, root: &Path) -> Result<()> {
-        self.check_open()?;
-        let invalid = |path: &Path, reason: &str| BrowserError::InvalidUrl {
-            url: path.display().to_string(),
-            reason: reason.to_owned(),
-        };
-        let root = root
-            .canonicalize()
-            .map_err(|e| invalid(root, &format!("cannot resolve the preview root: {e}")))?;
-        let file = file
-            .canonicalize()
-            .map_err(|e| invalid(file, &format!("cannot resolve the document: {e}")))?;
-        if !file.starts_with(&root) || !file.is_file() {
-            return Err(invalid(
-                &file,
-                "the document is not a regular file inside the preview root",
-            ));
-        }
-        let file_url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-        let root_url =
-            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&root.to_string_lossy()), true);
-        let mut allowed = url_string(&root_url);
-        if !allowed.ends_with('/') {
-            allowed.push('/');
-        }
-        self.inner.state.borrow_mut().local_root = Some(allowed);
-        // SAFETY: a WebKit call on the main thread; both URLs were made above and stay alive for the call.
-        let _ = unsafe {
-            self.inner
-                .view
-                .loadFileURL_allowingReadAccessToURL(&file_url, &root_url)
-        };
         Ok(())
     }
 
@@ -686,156 +530,6 @@ impl WebView {
         }
     }
 
-    /// The current page's console, oldest first.
-    pub fn console(&self) -> Vec<ConsoleEntry> {
-        self.inner
-            .state
-            .borrow()
-            .log
-            .console
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    /// The current page's failed requests (its own document's first, when it failed), oldest first.
-    pub fn network_errors(&self) -> Vec<NetworkError> {
-        self.inner
-            .state
-            .borrow()
-            .log
-            .network
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    /// Resolves when the next load settles: it finished, failed, or the view closed. A load that is replaced
-    /// by another waits for that one.
-    pub fn next_settle(&self) -> impl Future<Output = LoadOutcome> + use<> {
-        let (sender, receiver) = oneshot::channel();
-        if self.is_closed() {
-            let _ = sender.send(Err("the browser was closed".to_owned()));
-        } else {
-            self.inner.state.borrow_mut().settle_waiters.push(sender);
-        }
-        async move {
-            receiver
-                .await
-                .unwrap_or_else(|_| Err("the browser was closed".to_owned()))
-        }
-    }
-
-    /// Runs the JavaScript expression `script` in the main frame and returns its value as JSON (`undefined` as
-    /// `null`). It runs in WebKit's client content world: it shares the page's DOM but not its JavaScript
-    /// globals, so the page cannot tamper with what the script uses. Only pass scripts the app built (see
-    /// `xctx_browser::script`). A throw is [`BrowserError::Script`].
-    pub fn evaluate(&self, script: &str) -> impl Future<Output = Result<Value>> + use<> {
-        let (sender, receiver) = oneshot::channel::<std::result::Result<String, String>>();
-        if self.is_closed() {
-            let _ = sender.send(Err("the browser was closed".to_owned()));
-        } else {
-            let sender = Cell::new(Some(sender));
-            let handler = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
-                let Some(sender) = sender.take() else {
-                    return;
-                };
-                // SAFETY: WebKit passes valid objects (or null) that live for the duration of the call.
-                let outcome = unsafe {
-                    if let Some(error) = error.as_ref() {
-                        Err(error.localizedDescription().to_string())
-                    } else {
-                        match result.as_ref().and_then(|r| r.downcast_ref::<NSString>()) {
-                            Some(answer) => Ok(answer.to_string()),
-                            None => Err("the script gave no answer".to_owned()),
-                        }
-                    }
-                };
-                let _ = sender.send(outcome);
-            });
-            let world = unsafe { WKContentWorld::defaultClientWorld(self.inner.mtm) };
-            // SAFETY: a WebKit call on the main thread; the block is copied by WebKit.
-            unsafe {
-                self.inner
-                    .view
-                    .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-                        &NSString::from_str(&evaluation_script(script)),
-                        None,
-                        &world,
-                        Some(&handler),
-                    );
-            }
-        }
-        async move {
-            let answer = receiver
-                .await
-                .map_err(|_| BrowserError::Script("the page went away".to_owned()))?
-                .map_err(BrowserError::Script)?;
-            parse_evaluation(&answer)
-        }
-    }
-
-    /// A PNG of the page as the view shows it, or of the whole page from its top (at most
-    /// [`MAX_FULL_PAGE_HEIGHT`] points tall) with `full_page`.
-    pub fn snapshot(&self, full_page: bool) -> impl Future<Output = Result<Vec<u8>>> + use<> {
-        let this = self.clone();
-        async move {
-            this.check_open()?;
-            let size = if full_page {
-                let answer = this
-                    .evaluate(
-                        "({ width: Math.max(document.documentElement.clientWidth, window.innerWidth), \
-                         height: Math.max(document.documentElement.scrollHeight, \
-                         document.body ? document.body.scrollHeight : 0, window.innerHeight) })",
-                    )
-                    .await?;
-                let dim = |k: &str| answer.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-                Some((
-                    dim("width").max(1.0),
-                    dim("height").clamp(1.0, MAX_FULL_PAGE_HEIGHT),
-                ))
-            } else {
-                None
-            };
-            let (sender, receiver) = oneshot::channel::<std::result::Result<Vec<u8>, String>>();
-            let sender = Cell::new(Some(sender));
-            let handler = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
-                let Some(sender) = sender.take() else {
-                    return;
-                };
-                // SAFETY: WebKit passes a valid image or error (or null) for the duration of the call.
-                let outcome = unsafe {
-                    match (image.as_ref(), error.as_ref()) {
-                        (_, Some(error)) => Err(error.localizedDescription().to_string()),
-                        (Some(image), None) => png_of(image),
-                        (None, None) => Err("WebKit returned no image".to_owned()),
-                    }
-                };
-                let _ = sender.send(outcome);
-            });
-            // SAFETY: WebKit calls on the main thread; the block is copied by WebKit.
-            unsafe {
-                let configuration = WKSnapshotConfiguration::new(this.inner.mtm);
-                if let Some((width, height)) = size {
-                    configuration.setRect(NSRect::new(
-                        NSPoint::new(0.0, 0.0),
-                        NSSize::new(width, height),
-                    ));
-                }
-                this.inner
-                    .view
-                    .takeSnapshotWithConfiguration_completionHandler(
-                        Some(&configuration),
-                        &handler,
-                    );
-            }
-            receiver
-                .await
-                .map_err(|_| BrowserError::Snapshot("the page went away".to_owned()))?
-                .map_err(BrowserError::Snapshot)
-        }
-    }
-
     fn check_open(&self) -> Result<()> {
         if self.is_closed() {
             Err(BrowserError::Unavailable(
@@ -847,44 +541,32 @@ impl WebView {
     }
 }
 
-/// The PNG encoding of `image`.
-fn png_of(image: &NSImage) -> std::result::Result<Vec<u8>, String> {
-    let tiff = image
-        .TIFFRepresentation()
-        .ok_or("the image has no bitmap")?;
-    let bitmap = NSBitmapImageRep::imageRepWithData(&tiff).ok_or("the image has no bitmap")?;
-    // SAFETY: an empty properties dictionary is valid for every file type.
-    let png = unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-    }
-    .ok_or("the image could not be encoded as PNG")?;
-    Ok(png.to_vec())
-}
-
 /// A local event monitor that hands the keyboard back to GPUI's view when the user clicks outside the web view
 /// while the page has it (GPUI's view does not take first responder on its own).
 fn focus_monitor(inner: &Rc<Inner>) -> Option<Retained<AnyObject>> {
     let view = inner.view.clone();
     let host = inner.host.clone();
+    let clicked_inside = Rc::clone(&inner.clicked_inside);
     let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes a valid event for the duration of the call.
         let ev = unsafe { event.as_ref() };
         if let Some(mtm) = MainThreadMarker::new()
-            && !view.isHidden()
             && let Some(window) = view.window()
             && ev.window(mtm).is_some_and(|w| w == window)
-            && window
-                .firstResponder()
-                .and_then(|r| r.downcast::<NSView>().ok())
-                .is_some_and(|r| r.isDescendantOf(&view))
         {
             let point = view.convertPoint_fromView(ev.locationInWindow(), None);
             let bounds = view.bounds();
-            let inside = point.x >= bounds.origin.x
+            let inside = !view.isHidden()
+                && point.x >= bounds.origin.x
                 && point.y >= bounds.origin.y
                 && point.x <= bounds.origin.x + bounds.size.width
                 && point.y <= bounds.origin.y + bounds.size.height;
-            if !inside {
+            clicked_inside.set(inside);
+            let page_has_keys = window
+                .firstResponder()
+                .and_then(|r| r.downcast::<NSView>().ok())
+                .is_some_and(|r| r.isDescendantOf(&view));
+            if !inside && page_has_keys {
                 window.makeFirstResponder(Some(&host));
             }
         }

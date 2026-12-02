@@ -164,7 +164,10 @@ fn open_session_resumes_and_hydrates_real_omp_session() {
         let dir = session_dir.path().to_string_lossy().into_owned();
         started
             .client
-            .send(&Command::open_session(&dir).with_id("open-1"))
+            .send(
+                &Command::raw("open_session", serde_json::json!({"sessionDir": dir}))
+                    .with_id("open-1"),
+            )
             .expect("send open_session");
 
         let mut got_history = false;

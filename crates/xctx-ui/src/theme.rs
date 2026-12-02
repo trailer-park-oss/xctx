@@ -1,7 +1,6 @@
 //! Colours, spacing, radii and font sizes shared by every xctx component.
 
-use gpui::{App, Global, Hsla, Pixels, px, rgb};
-use xctx_layout::PaneKind;
+use gpui::{App, BoxShadow, Global, Hsla, Pixels, point, px, rgb};
 
 /// The colours of the xctx window. Set one as a GPUI global (`cx.set_global(Theme::dark())`) to restyle every
 /// component; [`Theme::of`] falls back to [`Theme::dark`] when none is set.
@@ -70,19 +69,6 @@ pub enum Tone {
     Danger,
 }
 
-impl Tone {
-    /// The tone of a pane's role badge: agents use the accent, shells success, git panes warning, plugin panes
-    /// neutral.
-    pub fn for_pane_kind(kind: PaneKind) -> Self {
-        match kind {
-            PaneKind::Agent => Self::Accent,
-            PaneKind::Shell => Self::Success,
-            PaneKind::Git => Self::Warning,
-            PaneKind::Plugin | PaneKind::File => Self::Neutral,
-        }
-    }
-}
-
 /// The colours of a tinted element such as a badge, from [`Theme::tone`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToneColors {
@@ -109,8 +95,6 @@ impl Theme {
     pub const SPACE_3: Pixels = px(12.0);
     /// Large gap: 16px.
     pub const SPACE_4: Pixels = px(16.0);
-    /// Large gap: 24px.
-    pub const SPACE_6: Pixels = px(24.0);
 
     /// Corner radius of badges and small controls.
     pub const RADIUS_SM: Pixels = px(4.0);
@@ -138,8 +122,6 @@ impl Theme {
     pub const TRAFFIC_LIGHT_INSET: Pixels = px(78.0);
     /// Where the traffic lights sit, from the window's top-left corner, so they are centred in the title bar.
     pub const TRAFFIC_LIGHT_POSITION: (Pixels, Pixels) = (px(14.0), px(13.0));
-    /// Height of the status bar.
-    pub const STATUS_BAR_HEIGHT: Pixels = px(24.0);
     /// Height of a pane's header strip.
     pub const PANE_HEADER_HEIGHT: Pixels = px(28.0);
     /// Thickness of the gap between split panes, where a divider is grabbed; a hovered or dragged divider draws a
@@ -259,11 +241,6 @@ impl Theme {
         cx.try_global::<Self>().copied().unwrap_or_else(Self::dark)
     }
 
-    /// The identity colour for the `index`-th non-orchestrator agent in creation order.
-    pub fn agent_color(&self, index: usize) -> Hsla {
-        self.agent[index % self.agent.len()]
-    }
-
     /// The text, fill and outline colours for `tone`. Tinted tones use the tone's colour for text over a faint
     /// fill of the same colour.
     pub fn tone(&self, tone: Tone) -> ToneColors {
@@ -290,6 +267,68 @@ impl Theme {
     /// The outline of a pane or input: [`Theme::accent`] when focused, else [`Theme::border`].
     pub fn outline(&self, focused: bool) -> Hsla {
         if focused { self.accent } else { self.border }
+    }
+
+    /// Opacity of [`Theme::accent_wash`].
+    pub const ACCENT_WASH_ALPHA: f32 = 0.20;
+    /// Opacity of [`Theme::accent_glow`].
+    pub const ACCENT_GLOW_ALPHA: f32 = 0.25;
+    /// Opacity of [`Theme::accent_edge`].
+    pub const ACCENT_EDGE_ALPHA: f32 = 0.50;
+    /// The blur of a [`Theme::glow`] at strength 1; its spread is a tenth of that.
+    pub const GLOW_BLUR: Pixels = px(10.0);
+
+    /// A faint accent fill (the accent at [`Theme::ACCENT_WASH_ALPHA`]): the icon tile of the drag card and of the
+    /// drop preview, a grabbed divider's halo. Stronger than [`Theme::selection`], for small marks rather than rows.
+    pub fn accent_wash(&self) -> Hsla {
+        self.accent.alpha(Self::ACCENT_WASH_ALPHA)
+    }
+
+    /// The accent for a soft glow around something active (the accent at [`Theme::ACCENT_GLOW_ALPHA`]); pass it to
+    /// [`Theme::glow`] or [`Theme::inset_glow`].
+    pub fn accent_glow(&self) -> Hsla {
+        self.accent.alpha(Self::ACCENT_GLOW_ALPHA)
+    }
+
+    /// A half-strength accent outline (the accent at [`Theme::ACCENT_EDGE_ALPHA`]): a pane that would take what is
+    /// dragged, the drag card, a selected button. Quieter than the full [`Theme::accent`] of the focus ring.
+    pub fn accent_edge(&self) -> Hsla {
+        self.accent.alpha(Self::ACCENT_EDGE_ALPHA)
+    }
+
+    /// A halo of `color` centred on an element (no offset), for hover and focus glows. `strength` scales it: the
+    /// blur is [`Theme::GLOW_BLUR`] times `strength` and the spread a tenth of that, so animating `strength` from 0
+    /// blooms it from nothing. A negative or non-finite `strength` counts as 0.
+    pub fn glow(color: Hsla, strength: f32) -> BoxShadow {
+        let strength = Self::glow_strength(strength);
+        BoxShadow {
+            color,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: Self::GLOW_BLUR * strength,
+            spread_radius: Self::GLOW_BLUR * (strength / 10.0),
+            inset: false,
+        }
+    }
+
+    /// Like [`Theme::glow`], but inside the element's edge, fading toward its middle: the blur is
+    /// [`Theme::GLOW_BLUR`] times `strength` and the edge is pulled in by a fifth of that.
+    pub fn inset_glow(color: Hsla, strength: f32) -> BoxShadow {
+        let strength = Self::glow_strength(strength);
+        BoxShadow {
+            color,
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: Self::GLOW_BLUR * strength,
+            spread_radius: -(Self::GLOW_BLUR * (strength / 5.0)),
+            inset: true,
+        }
+    }
+
+    fn glow_strength(strength: f32) -> f32 {
+        if strength.is_finite() {
+            strength.max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// This theme for a translucent, blurred window: the window chrome and the panes let the blurred desktop
@@ -403,7 +442,6 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(theme.agent_color(6), theme.agent[0]);
         }
     }
 
@@ -428,16 +466,49 @@ mod tests {
     }
 
     #[test]
-    fn pane_kinds_have_distinct_tones() {
-        let tones = [PaneKind::Agent, PaneKind::Shell, PaneKind::Git].map(Tone::for_pane_kind);
-        assert_eq!(tones, [Tone::Accent, Tone::Success, Tone::Warning]);
-    }
-
-    #[test]
     fn outline_follows_focus() {
         let theme = Theme::dark();
         assert_eq!(theme.outline(true), theme.accent);
         assert_eq!(theme.outline(false), theme.border);
+    }
+
+    #[test]
+    fn accent_tints_rise_from_wash_to_edge() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let (wash, glow, edge) = (
+                theme.accent_wash(),
+                theme.accent_glow(),
+                theme.accent_edge(),
+            );
+            for tint in [wash, glow, edge] {
+                assert_eq!(
+                    (tint.h, tint.s, tint.l),
+                    (theme.accent.h, theme.accent.s, theme.accent.l)
+                );
+            }
+            assert!(
+                theme.selection.a < wash.a && wash.a < glow.a && glow.a < edge.a && edge.a < 1.0
+            );
+        }
+    }
+
+    #[test]
+    fn glows_scale_with_strength_and_never_go_negative() {
+        let color = Theme::dark().accent_glow();
+        let full = Theme::glow(color, 1.0);
+        assert_eq!((full.blur_radius, full.spread_radius), (px(10.0), px(1.0)));
+        assert!(!full.inset && full.offset == point(px(0.0), px(0.0)));
+        assert_eq!(Theme::glow(color, 2.0).blur_radius, px(20.0));
+        for bad in [-1.0, f32::NAN] {
+            let none = Theme::glow(color, bad);
+            assert_eq!((none.blur_radius, none.spread_radius), (px(0.0), px(0.0)));
+        }
+        let inner = Theme::inset_glow(color, 2.0);
+        assert!(inner.inset);
+        assert_eq!(
+            (inner.blur_radius, inner.spread_radius),
+            (px(20.0), px(-4.0))
+        );
     }
 
     #[test]

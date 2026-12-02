@@ -13,6 +13,7 @@ mod error;
 pub mod input;
 mod pty;
 mod session;
+mod size;
 mod snapshot;
 
 pub use config::TerminalConfig;
@@ -21,6 +22,7 @@ pub use emulator::{
 };
 pub use error::TermError;
 pub use session::TerminalSession;
+pub use size::TermSize;
 pub use snapshot::{
     AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot,
     KittyKeyboardFlags, MouseEncoding, MouseReporting, Rgb, SelectionSpan, TerminalModes,

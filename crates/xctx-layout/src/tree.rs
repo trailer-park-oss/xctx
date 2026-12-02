@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::LayoutError;
-use crate::geometry::{DividerRect, LayoutResult, PaneRect, Rect};
+use crate::geometry::{DividerRect, DropPreview, LayoutResult, PaneRect, Rect};
 
 /// The smallest share a split can give its first side; ratios below it are raised to it.
 pub const MIN_SPLIT_RATIO: f32 = 0.1;
@@ -12,19 +10,16 @@ pub const MAX_SPLIT_RATIO: f32 = 0.9;
 
 /// Identifies a pane. The app allocates these and keeps each pane's content keyed by its id; a tree never holds
 /// the same id twice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PaneId(pub u64);
 
 /// Identifies a split (and so its divider) within one tree. The tree allocates these; use them with
 /// [`PaneTree::set_split_ratio`] when a divider is dragged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SplitId(pub u64);
 
 /// How a split places its two sides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SplitAxis {
     /// Side by side: the first side on the left, the second on the right, a vertical divider between them.
     Horizontal,
@@ -33,8 +28,7 @@ pub enum SplitAxis {
 }
 
 /// A direction to move focus in, by where panes sit on screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusDirection {
     /// Towards smaller x.
     Left,
@@ -48,8 +42,7 @@ pub enum FocusDirection {
 
 /// Where a pane dragged over another pane lands: beside it on one side (the target is split there), or in its
 /// place (the two panes swap).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropEdge {
     /// To the left of the target, which keeps the right side.
     Left,
@@ -106,11 +99,25 @@ impl DropEdge {
             Self::Center => rect,
         }
     }
+
+    /// What the drop preview over a pane says a drop at this edge does, such as `Split left` or `Swap`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Split left",
+            Self::Right => "Split right",
+            Self::Top => "Split above",
+            Self::Bottom => "Split below",
+            Self::Center => "Swap",
+        }
+    }
 }
 
+/// The id [`PaneTree::drop_preview`] gives what a drop brings that is not a pane of the tree (a tab, or a pane of
+/// another tab), so the space it opens can be found in the previewed layout. Never a real pane's id.
+const INCOMING: PaneId = PaneId(u64::MAX);
+
 /// A node of the binary split tree: a pane, or a split of two subtrees.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PaneNode {
     /// A single pane.
     Leaf {
@@ -189,6 +196,30 @@ impl PaneNode {
             Self::Split { first, second, .. } => {
                 first.swap_leaves(a, b);
                 second.swap_leaves(a, b);
+            }
+        }
+    }
+
+    /// A copy whose splits take ids counting up from `next` (the first one is `next + 1`).
+    fn renumbered(&self, next: &mut u64) -> PaneNode {
+        match self {
+            Self::Leaf { pane } => Self::Leaf { pane: *pane },
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                *next = next.saturating_add(1);
+                let id = SplitId(*next);
+                Self::Split {
+                    id,
+                    axis: *axis,
+                    ratio: *ratio,
+                    first: Box::new(first.renumbered(next)),
+                    second: Box::new(second.renumbered(next)),
+                }
             }
         }
     }
@@ -367,41 +398,11 @@ impl PaneNode {
 /// A tree always has at least one pane, the focused pane is always in it, and a zoomed pane is always the
 /// focused one. Moving focus to another pane or splitting a pane ends the zoom. Every failing operation returns a
 /// [`LayoutError`] and leaves the tree unchanged.
-///
-/// Serializes to JSON as `{ "root", "focused", "zoomed" }`; deserializing checks those invariants and fails
-/// with the [`LayoutError`] message when they do not hold.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "PaneTreeRepr", into = "PaneTreeRepr")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PaneTree {
     root: PaneNode,
     focused: PaneId,
     zoomed: Option<PaneId>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PaneTreeRepr {
-    root: PaneNode,
-    focused: PaneId,
-    #[serde(default)]
-    zoomed: Option<PaneId>,
-}
-
-impl TryFrom<PaneTreeRepr> for PaneTree {
-    type Error = LayoutError;
-
-    fn try_from(repr: PaneTreeRepr) -> Result<Self, Self::Error> {
-        Self::from_parts(repr.root, repr.focused, repr.zoomed)
-    }
-}
-
-impl From<PaneTree> for PaneTreeRepr {
-    fn from(tree: PaneTree) -> Self {
-        Self {
-            root: tree.root,
-            focused: tree.focused,
-            zoomed: tree.zoomed,
-        }
-    }
 }
 
 /// `ratio` clamped to the allowed range, or an error when it is not a number.
@@ -426,47 +427,6 @@ impl PaneTree {
             focused: root_pane,
             zoomed: None,
         }
-    }
-
-    /// A tree from its parts, after checking every invariant: unique pane and split ids, ratios in range, the
-    /// focused pane in the tree, and the zoomed pane (if any) being the focused one.
-    pub(crate) fn from_parts(
-        root: PaneNode,
-        focused: PaneId,
-        zoomed: Option<PaneId>,
-    ) -> Result<Self, LayoutError> {
-        let mut panes = Vec::new();
-        root.collect_panes(&mut panes);
-        let mut seen = HashSet::new();
-        for pane in &panes {
-            if !seen.insert(*pane) {
-                return Err(LayoutError::DuplicatePane(*pane));
-            }
-        }
-        let mut splits = Vec::new();
-        root.collect_splits(&mut splits);
-        let mut seen_splits = HashSet::new();
-        for (id, ratio) in splits {
-            if !seen_splits.insert(id) {
-                return Err(LayoutError::DuplicateSplit(id));
-            }
-            if !(MIN_SPLIT_RATIO..=MAX_SPLIT_RATIO).contains(&ratio) {
-                return Err(LayoutError::InvalidRatio(ratio));
-            }
-        }
-        if !seen.contains(&focused) {
-            return Err(LayoutError::UnknownPane(focused));
-        }
-        if let Some(z) = zoomed
-            && z != focused
-        {
-            return Err(LayoutError::InvalidZoom(z));
-        }
-        Ok(Self {
-            root,
-            focused,
-            zoomed,
-        })
     }
 
     /// The root of the split tree, for walking its structure.
@@ -525,33 +485,6 @@ impl PaneTree {
             axis,
             ratio,
             first: Box::new(PaneNode::Leaf { pane: target }),
-            second: Box::new(PaneNode::Leaf { pane: new_pane }),
-        };
-        self.focused = new_pane;
-        self.zoomed = None;
-        Ok(id)
-    }
-
-    /// Split the whole tree in two along `axis`: everything there is now keeps the first side (left or top) with
-    /// `ratio` of the space, and `new_pane` takes the second side and the focus. Ends any zoom. `ratio` is
-    /// clamped to [`MIN_SPLIT_RATIO`]..=[`MAX_SPLIT_RATIO`]. Returns the new split's id.
-    pub fn split_root(
-        &mut self,
-        axis: SplitAxis,
-        new_pane: PaneId,
-        ratio: f32,
-    ) -> Result<SplitId, LayoutError> {
-        let ratio = checked_ratio(ratio)?;
-        if self.contains(new_pane) {
-            return Err(LayoutError::DuplicatePane(new_pane));
-        }
-        let id = self.fresh_split_id();
-        let old = std::mem::replace(&mut self.root, PaneNode::Leaf { pane: new_pane });
-        self.root = PaneNode::Split {
-            id,
-            axis,
-            ratio,
-            first: Box::new(old),
             second: Box::new(PaneNode::Leaf { pane: new_pane }),
         };
         self.focused = new_pane;
@@ -736,6 +669,96 @@ impl PaneTree {
         self.focused = pane;
         self.zoomed = None;
         Ok(())
+    }
+
+    /// Put all of `other` beside `target`, as dropping a whole tab on a pane does: `target` is split in half and
+    /// `other` takes the `edge` side (a [`DropEdge::Center`] drop takes the right side). `other`'s own dividers
+    /// keep their ratios and are given ids unused here. `other`'s focused pane takes the focus and any zoom ends.
+    /// Fails, leaving the tree unchanged, when `target` is not here or `other` shares a pane with it.
+    pub fn graft(
+        &mut self,
+        target: PaneId,
+        edge: DropEdge,
+        other: &PaneTree,
+    ) -> Result<(), LayoutError> {
+        if !self.contains(target) {
+            return Err(LayoutError::UnknownPane(target));
+        }
+        if let Some(shared) = other.panes().into_iter().find(|pane| self.contains(*pane)) {
+            return Err(LayoutError::DuplicatePane(shared));
+        }
+        let (axis, other_first) = match edge {
+            DropEdge::Left => (SplitAxis::Horizontal, true),
+            DropEdge::Right | DropEdge::Center => (SplitAxis::Horizontal, false),
+            DropEdge::Top => (SplitAxis::Vertical, true),
+            DropEdge::Bottom => (SplitAxis::Vertical, false),
+        };
+        let join = self.fresh_split_id();
+        let mut next = join.0;
+        let grafted = other.root.renumbered(&mut next);
+        let Some(slot) = self.root.leaf_mut(target) else {
+            return Err(LayoutError::UnknownPane(target));
+        };
+        let target_leaf = PaneNode::Leaf { pane: target };
+        let (first, second) = if other_first {
+            (grafted, target_leaf)
+        } else {
+            (target_leaf, grafted)
+        };
+        *slot = PaneNode::Split {
+            id: join,
+            axis,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        self.focused = other.focused;
+        self.zoomed = None;
+        Ok(())
+    }
+
+    /// The edge a drop at `edge` of one of this tree's panes really takes. `dragged_pane` is the pane being
+    /// dropped, or `None` for something that is not a pane (such as a tab). Only a pane already in this tree can
+    /// swap places with another ([`DropEdge::Center`]); anything else joins beside the target, so its middle
+    /// counts as [`DropEdge::Right`], as [`PaneTree::graft`] places it.
+    pub fn effective_drop_edge(&self, dragged_pane: Option<PaneId>, edge: DropEdge) -> DropEdge {
+        let swaps = dragged_pane.is_some_and(|pane| self.contains(pane));
+        if edge == DropEdge::Center && !swaps {
+            DropEdge::Right
+        } else {
+            edge
+        }
+    }
+
+    /// The layout inside `bounds` this tree would have if `dragged_pane` (or, for `None`, something new such as a
+    /// tab) were dropped at `edge` of `target`, and where it would land. A pane of this tree moves as
+    /// [`PaneTree::drop_pane`] moves it; anything else opens a space as [`PaneTree::graft`] does. `None` when the
+    /// drop would fail (`target` is not here, or the pane is dropped on itself). The tree is not changed.
+    pub fn drop_preview(
+        &self,
+        dragged_pane: Option<PaneId>,
+        target: PaneId,
+        edge: DropEdge,
+        bounds: Rect,
+        divider_thickness: f32,
+    ) -> Option<DropPreview> {
+        let mut preview = self.clone();
+        let incoming = match dragged_pane {
+            Some(pane) if self.contains(pane) => {
+                if pane == target {
+                    return None;
+                }
+                preview.drop_pane(pane, target, edge).ok()?;
+                pane
+            }
+            _ => {
+                preview.graft(target, edge, &PaneTree::new(INCOMING)).ok()?;
+                INCOMING
+            }
+        };
+        let layout = preview.layout(bounds, divider_thickness);
+        let landing = layout.pane(incoming)?;
+        Some(DropPreview { layout, landing })
     }
 
     /// The rectangles of the visible panes and dividers inside `bounds`. Each split puts a divider
@@ -936,31 +959,6 @@ mod tests {
         let other = tree.split(P1, SplitAxis::Vertical, P3, 0.5).unwrap();
         assert_ne!(split, other);
         assert_eq!(tree.panes(), vec![P1, P3, P2]);
-    }
-
-    #[test]
-    fn split_root_puts_the_whole_tree_first_and_the_new_pane_second() {
-        let (mut tree, outer, inner) = one_beside_two();
-        tree.set_zoom(Some(P3)).unwrap();
-        let root = tree.split_root(SplitAxis::Horizontal, P4, 0.65).unwrap();
-        assert!(root != outer && root != inner);
-        assert_eq!(tree.panes(), vec![P1, P2, P3, P4]);
-        assert_eq!(tree.focused(), P4);
-        assert!(!tree.is_zoomed());
-        assert!(approx(split_ratio(&tree, root), 0.65));
-        let layout = tree.layout(Rect::new(0.0, 0.0, 1000.0, 500.0), 0.0);
-        let p4 = layout.panes.iter().find(|p| p.id == P4).map(|p| p.rect);
-        assert_rect(p4.unwrap(), 650.0, 0.0, 350.0, 500.0);
-        let before = tree.clone();
-        assert_eq!(
-            tree.split_root(SplitAxis::Vertical, P2, 0.5),
-            Err(LayoutError::DuplicatePane(P2))
-        );
-        assert!(matches!(
-            tree.split_root(SplitAxis::Vertical, PaneId(9), f32::NAN),
-            Err(LayoutError::InvalidRatio(_))
-        ));
-        assert_eq!(tree, before);
     }
 
     #[test]
@@ -1282,92 +1280,6 @@ mod tests {
     }
 
     #[test]
-    fn tree_round_trips_through_json() {
-        let mut tree = grid();
-        tree.set_split_ratio(SplitId(0), 0.3).unwrap();
-        tree.set_zoom(Some(P3)).unwrap();
-        let json = serde_json::to_string(&tree).unwrap();
-        let back: PaneTree = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, tree);
-        assert_eq!(
-            back.layout(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0),
-            tree.layout(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0)
-        );
-    }
-
-    #[test]
-    fn tree_json_format_is_readable() {
-        let mut tree = PaneTree::new(P1);
-        tree.split(P1, SplitAxis::Vertical, P2, 0.5).unwrap();
-        let value = serde_json::to_value(&tree).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "root": {
-                    "type": "split",
-                    "id": 0,
-                    "axis": "vertical",
-                    "ratio": 0.5,
-                    "first": { "type": "leaf", "pane": 1 },
-                    "second": { "type": "leaf", "pane": 2 }
-                },
-                "focused": 2,
-                "zoomed": null
-            })
-        );
-        let without_zoom: PaneTree = serde_json::from_value(serde_json::json!({
-            "root": { "type": "leaf", "pane": 7 },
-            "focused": 7
-        }))
-        .unwrap();
-        assert_eq!(without_zoom, PaneTree::new(PaneId(7)));
-    }
-
-    #[test]
-    fn deserializing_an_invalid_tree_fails() {
-        let leaf = |pane: u64| serde_json::json!({ "type": "leaf", "pane": pane });
-        let split = |id: u64, ratio: f32, a, b| {
-            serde_json::json!({
-                "type": "split", "id": id, "axis": "horizontal", "ratio": ratio, "first": a, "second": b
-            })
-        };
-        let cases = [
-            (
-                serde_json::json!({ "root": leaf(1), "focused": 2 }),
-                "pane 2 is not in the layout",
-            ),
-            (
-                serde_json::json!({ "root": split(0, 0.5, leaf(1), leaf(1)), "focused": 1 }),
-                "pane 1 is already in the layout",
-            ),
-            (
-                serde_json::json!({
-                    "root": split(0, 0.5, leaf(1), split(0, 0.5, leaf(2), leaf(3))),
-                    "focused": 1
-                }),
-                "split 0 appears more than once",
-            ),
-            (
-                serde_json::json!({ "root": split(0, 0.95, leaf(1), leaf(2)), "focused": 1 }),
-                "split ratio 0.95",
-            ),
-            (
-                serde_json::json!({
-                    "root": split(0, 0.5, leaf(1), leaf(2)), "focused": 1, "zoomed": 2
-                }),
-                "zoomed pane 2",
-            ),
-        ];
-        for (case, message) in cases {
-            let result: Result<PaneTree, _> = serde_json::from_value(case.clone());
-            match result {
-                Ok(_) => panic!("accepted {case}"),
-                Err(e) => assert!(e.to_string().contains(message), "{e} lacks {message:?}"),
-            }
-        }
-    }
-
-    #[test]
     fn drop_edge_is_the_middle_or_the_nearest_side() {
         let rect = Rect::new(100.0, 0.0, 400.0, 200.0);
         assert_eq!(DropEdge::at(rect, 300.0, 100.0), DropEdge::Center);
@@ -1382,6 +1294,102 @@ mod tests {
             DropEdge::at(Rect::new(0.0, 0.0, 0.0, 10.0), 0.0, 0.0),
             DropEdge::Center
         );
+    }
+
+    #[test]
+    fn drop_labels() {
+        assert_eq!(DropEdge::Center.label(), "Swap");
+        assert_eq!(DropEdge::Left.label(), "Split left");
+        assert_eq!(DropEdge::Right.label(), "Split right");
+        assert_eq!(DropEdge::Top.label(), "Split above");
+        assert_eq!(DropEdge::Bottom.label(), "Split below");
+    }
+
+    fn two_side_by_side() -> PaneTree {
+        let mut tree = PaneTree::new(P1);
+        tree.split(P1, SplitAxis::Horizontal, P2, 0.5).unwrap();
+        tree
+    }
+
+    const VIEW: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 200.0,
+        height: 100.0,
+    };
+
+    #[test]
+    fn something_new_held_over_an_edge_previews_the_split_it_would_make() {
+        let tree = two_side_by_side();
+        let preview = tree
+            .drop_preview(None, P2, DropEdge::Bottom, VIEW, 0.0)
+            .expect("something new is taken at the bottom of a pane");
+        assert_eq!(preview.landing, Rect::new(100.0, 50.0, 100.0, 50.0));
+        // The pane it is over makes room above; the other pane does not move.
+        assert_eq!(
+            preview.layout.pane(P2),
+            Some(Rect::new(100.0, 0.0, 100.0, 50.0))
+        );
+        assert_eq!(
+            preview.layout.pane(P1),
+            Some(Rect::new(0.0, 0.0, 100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn a_pane_of_this_tree_previews_its_move_and_its_own_landing_place() {
+        let tree = two_side_by_side();
+        let preview = tree
+            .drop_preview(Some(P1), P2, DropEdge::Top, VIEW, 0.0)
+            .expect("a pane is taken at the top of another");
+        assert_eq!(preview.landing, Rect::new(0.0, 0.0, 200.0, 50.0));
+        assert_eq!(preview.layout.pane(P1), Some(preview.landing));
+        assert_eq!(
+            preview.layout.pane(P2),
+            Some(Rect::new(0.0, 50.0, 200.0, 50.0))
+        );
+        assert_eq!(preview.layout.pane(INCOMING), None);
+    }
+
+    #[test]
+    fn a_pane_of_another_tree_previews_like_something_new() {
+        let tree = two_side_by_side();
+        let foreign = tree.drop_preview(Some(PaneId(7)), P2, DropEdge::Left, VIEW, 0.0);
+        let new = tree.drop_preview(None, P2, DropEdge::Left, VIEW, 0.0);
+        assert!(foreign.is_some());
+        assert_eq!(foreign, new);
+    }
+
+    #[test]
+    fn a_drop_on_a_missing_pane_or_on_itself_previews_nothing() {
+        let tree = two_side_by_side();
+        assert!(
+            tree.drop_preview(None, PaneId(5), DropEdge::Left, VIEW, 0.0)
+                .is_none()
+        );
+        assert!(
+            tree.drop_preview(Some(P1), P1, DropEdge::Left, VIEW, 0.0)
+                .is_none()
+        );
+        assert_eq!(tree, two_side_by_side());
+    }
+
+    #[test]
+    fn only_a_pane_of_this_tree_swaps_in_the_middle_others_join_on_the_right() {
+        let tree = two_side_by_side();
+        assert_eq!(
+            tree.effective_drop_edge(Some(P1), DropEdge::Center),
+            DropEdge::Center
+        );
+        assert_eq!(
+            tree.effective_drop_edge(Some(PaneId(7)), DropEdge::Center),
+            DropEdge::Right
+        );
+        assert_eq!(
+            tree.effective_drop_edge(None, DropEdge::Center),
+            DropEdge::Right
+        );
+        assert_eq!(tree.effective_drop_edge(None, DropEdge::Top), DropEdge::Top);
     }
 
     #[test]
@@ -1403,9 +1411,6 @@ mod tests {
         assert_rect(layout.pane(P2).unwrap(), 50.0, 0.0, 50.0, 50.0);
         assert_rect(layout.pane(P3).unwrap(), 50.0, 50.0, 50.0, 50.0);
         assert_rect(layout.pane(P4).unwrap(), 0.0, 0.0, 25.0, 100.0);
-        // The round trip through serde still holds every invariant.
-        let saved = serde_json::to_value(&tree).unwrap();
-        assert_eq!(serde_json::from_value::<PaneTree>(saved).unwrap(), tree);
     }
 
     #[test]
@@ -1444,5 +1449,41 @@ mod tests {
         assert_rect(layout.pane(P2).unwrap(), 0.0, 0.0, 100.0, 50.0);
         assert_rect(layout.pane(P1).unwrap(), 0.0, 50.0, 100.0, 50.0);
         assert_eq!(layout.dividers.len(), 1);
+    }
+
+    #[test]
+    fn grafting_a_tree_puts_it_on_the_dropped_side_with_fresh_split_ids() {
+        let mut tree = PaneTree::new(P1);
+        tree.split(P1, SplitAxis::Horizontal, P2, 0.5).unwrap();
+        let mut other = PaneTree::new(PaneId(10));
+        other
+            .split(PaneId(10), SplitAxis::Vertical, PaneId(11), 0.25)
+            .unwrap();
+        tree.graft(P2, DropEdge::Bottom, &other).unwrap();
+        let mut ids = Vec::new();
+        tree.root().collect_splits(&mut ids);
+        let unique: HashSet<SplitId> = ids.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(unique.len(), 3);
+        assert_eq!(tree.focused(), PaneId(11));
+        let layout = tree.layout(Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+        assert_rect(layout.pane(P1).unwrap(), 0.0, 0.0, 50.0, 100.0);
+        assert_rect(layout.pane(P2).unwrap(), 50.0, 0.0, 50.0, 50.0);
+        assert_rect(layout.pane(PaneId(10)).unwrap(), 50.0, 50.0, 50.0, 12.5);
+    }
+
+    #[test]
+    fn grafting_a_tree_that_shares_a_pane_or_onto_a_missing_pane_fails_unchanged() {
+        let mut tree = PaneTree::new(P1);
+        let before = tree.clone();
+        assert!(matches!(
+            tree.graft(P1, DropEdge::Left, &PaneTree::new(P1)),
+            Err(LayoutError::DuplicatePane(_))
+        ));
+        assert!(matches!(
+            tree.graft(PaneId(9), DropEdge::Left, &PaneTree::new(P2)),
+            Err(LayoutError::UnknownPane(_))
+        ));
+        assert_eq!(tree, before);
     }
 }

@@ -8,35 +8,34 @@
 //!   fails on something new: an unknown frame is kept as it is.
 //! - [`client`]: the child process, its two threads and the handshake.
 //! - [`model`]: [`SessionModel`], a pure reducer from frames to the state a pane draws, and the [`Effect`]s the
-//!   host carries out. Replaying a recorded conversation (`tests/fixtures`) reproduces a session exactly.
-//! - [`dialog`]: the pending-request registry and the one answer path for forms, selects, confirms, inputs and
-//!   tool approvals, with the danger classifier the Inbox uses.
+//!   host carries out. Replaying a recorded conversation (`tests/fixtures`) reproduces a session exactly. Its
+//!   entries and tool calls are shared between clones ([`Entries`], [`ToolRuns`]), so a snapshot is cheap.
+//! - [`tool`]: what a tool call is about ([`ToolKind`], [`ToolInput`]), read from its arguments once.
 //! - [`form`]: omp's `ask` tool sends an HTML form; this parses the subset omp produces and checks answers the
 //!   way omp does, so a reply omp would reject is never sent.
 //!
-//! Nothing here approves anything: a tool approval is a [`Gate`] the user answers.
+//! Nothing here approves anything: a tool approval is a request the user answers.
 
 #![warn(missing_docs)]
 
 pub mod client;
 pub mod codec;
 pub mod command;
-pub mod dialog;
 mod error;
 pub mod form;
 pub mod frame;
 pub mod model;
-pub mod sessions;
+mod shared;
+mod status;
+pub mod tool;
 
 pub use client::{Incoming, LaunchSpec, OmpClient, Started};
-pub use command::{Command, Image, Queue, Streaming, SubagentLevel};
-pub use dialog::{
-    Answer, Change, Danger, DangerClass, DialogError, Dialogs, Kind, Origin, Pending, Permission,
-};
+pub use command::{Command, CommandKind, Image, Queue, Streaming, SubagentLevel};
 pub use error::{OmpError, Result};
 pub use frame::{Approval, Frame, PromptResult, Ready, Response, UiMethod, UiRequest};
 pub use model::{
-    AssistantEntry, Block, BtwRecord, Effect, Entry, Gate, GateKind, Level, Phase, SessionInfo,
-    SessionModel, Subagent, Todo, TodoPhase, ToolRun, ToolState,
+    AssistantEntry, Block, BtwRecord, Effect, Entries, Entry, Level, Phase, SessionInfo,
+    SessionModel, Subagent, Todo, TodoPhase, ToolRun, ToolRuns, ToolState,
 };
-pub use sessions::{SessionSummary, list_sessions_in_dir};
+pub use status::{BtwStatus, StopReason, SubagentStatus, TodoStatus};
+pub use tool::{ToolInput, ToolKind};

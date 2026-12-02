@@ -1,18 +1,22 @@
-//! Assistant markdown, parsed with `pulldown-cmark` into blocks the transcript draws with GPUI text. Code blocks and
-//! diffs are plain monospace (diff lines take the theme's success and danger colours); there is no syntax
-//! highlighting.
+//! Assistant markdown, parsed with `pulldown-cmark` into blocks the transcript draws with GPUI text. Code blocks are
+//! monospace with syntax highlighting for known languages ([`HighlightCache`] keeps it between renders); diff lines
+//! take the theme's success and danger colours.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle,
     StyledText, UnderlineStyle, div, prelude::*, px,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use xctx_ui::{Button, ButtonSize, ButtonVariant, IconName, Theme};
+use xctx_ui::Theme;
 
-use crate::changes::CopyCallback;
+use crate::callbacks::CopyCallback;
 use crate::selectable::{SegmentId, SelectContext, selectable_plain, selectable_styled};
+use crate::widgets::{CopyButton, plural};
 
 /// How a run of inline text is set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,8 +100,8 @@ pub enum MdBlock {
     Code {
         /// The fence's language tag, empty when none.
         lang: String,
-        /// The code, without the final line break.
-        text: String,
+        /// The code, without the final line break; shared so a copy button can hold it cheaply.
+        text: SharedString,
     },
     /// A list item.
     Item {
@@ -195,7 +199,7 @@ impl Builder {
                 self.flush();
                 self.out.push(MdBlock::Code {
                     lang: "math".to_owned(),
-                    text: text.trim_end().to_owned(),
+                    text: text.trim_end().to_owned().into(),
                 });
             }
             Event::Html(text) | Event::InlineHtml(text) => self.text(&text, false),
@@ -302,7 +306,10 @@ impl Builder {
                     if text.ends_with('\n') {
                         text.pop();
                     }
-                    self.out.push(MdBlock::Code { lang, text });
+                    self.out.push(MdBlock::Code {
+                        lang,
+                        text: text.into(),
+                    });
                 }
             }
             TagEnd::List(_) => {
@@ -485,30 +492,125 @@ fn diff_highlights(text: &str, theme: &Theme) -> Vec<(Range<usize>, HighlightSty
     out
 }
 
-/// A monospace block of `text`: plain, or coloured line by line when `diff` is set.
-pub fn code_block(text: &str, diff: bool, theme: &Theme) -> AnyElement {
-    code_block_selectable(text, diff, None, theme)
+/// Syntax highlighting worked out once per code block and reused by later renders.
+///
+/// Entries are addressed by a caller-chosen `key` (a block's place in its row) and checked against the block's
+/// language and length, so a reused key with new text is highlighted again rather than drawn with stale spans. A
+/// theme change drops everything. Keep one per transcript row and drop it when the row changes.
+#[derive(Default)]
+pub struct HighlightCache {
+    inner: RefCell<HighlightInner>,
 }
 
-/// Like [`code_block`], with mouse-drag text selection when `select` is provided.
-pub fn code_block_selectable(
-    text: &str,
-    diff: bool,
-    select: Option<(&SelectContext, SegmentId)>,
-    theme: &Theme,
-) -> AnyElement {
-    code_block_selectable_lang("", text, diff, select, theme)
+/// Highlight runs over a block's text.
+type Spans = Rc<[(Range<usize>, HighlightStyle)]>;
+
+/// One cached block: the language and text length it was worked out for, and its runs.
+struct CachedSpans {
+    lang: String,
+    len: usize,
+    spans: Spans,
 }
 
-/// Like [`code_block_selectable`], applying 200-language `syntect` syntax highlighting when
-/// `!diff` and `lang` is recognized.
-pub fn code_block_selectable_lang(
-    lang: &str,
-    text: &str,
-    diff: bool,
-    select: Option<(&SelectContext, SegmentId)>,
-    theme: &Theme,
-) -> AnyElement {
+#[derive(Default)]
+struct HighlightInner {
+    theme: Option<Theme>,
+    spans: HashMap<u64, CachedSpans>,
+}
+
+impl HighlightCache {
+    /// The spans for `text` in `lang` under `theme`, from the cache when it has them for `key`.
+    pub fn spans(&self, key: u64, lang: &str, text: &str, theme: &Theme) -> Spans {
+        let mut inner = self.inner.borrow_mut();
+        if inner.theme.as_ref() != Some(theme) {
+            inner.spans.clear();
+            inner.theme = Some(*theme);
+        }
+        if let Some(cached) = inner.spans.get(&key)
+            && cached.lang == lang
+            && cached.len == text.len()
+        {
+            return cached.spans.clone();
+        }
+        let spans: Spans = xctx_ui::highlight_code(lang, text, theme).into();
+        inner.spans.insert(
+            key,
+            CachedSpans {
+                lang: lang.to_owned(),
+                len: text.len(),
+                spans: spans.clone(),
+            },
+        );
+        spans
+    }
+}
+
+/// What a code block shows and how.
+pub struct CodeBlock<'a> {
+    /// The language for syntax highlighting; empty or unknown draws plain text.
+    pub lang: &'a str,
+    /// The code.
+    pub text: &'a str,
+    /// Colour it line by line as a unified diff instead of highlighting it.
+    pub diff: bool,
+    /// Mouse-drag selection, when the block takes part in it.
+    pub select: Option<(&'a SelectContext, SegmentId)>,
+    /// Where to keep the block's highlighting between renders, under the given key.
+    pub highlights: Option<(&'a HighlightCache, u64)>,
+}
+
+impl CodeBlock<'_> {
+    fn syntax_spans(&self, theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+        match self.highlights {
+            Some((cache, key)) => cache.spans(key, self.lang, self.text, theme).to_vec(),
+            None => xctx_ui::highlight_code(self.lang, self.text, theme),
+        }
+    }
+
+    /// The block's text, coloured, inside `body`.
+    fn fill(&self, body: gpui::Div, theme: &Theme) -> gpui::Div {
+        let text = self.text;
+        if let Some((ctx, seg)) = self.select {
+            let highlights = if self.diff {
+                diff_highlights(text, theme)
+            } else {
+                self.syntax_spans(theme)
+            };
+            let content = if highlights.is_empty() {
+                selectable_plain(seg, text.to_owned(), ctx, theme)
+            } else {
+                selectable_styled(
+                    seg,
+                    text.to_owned(),
+                    highlights,
+                    Vec::new(),
+                    Vec::new(),
+                    ctx,
+                    theme,
+                )
+            };
+            body.child(content)
+        } else if self.diff {
+            body.children(text.lines().map(|line| {
+                div()
+                    .w_full()
+                    .text_color(diff_line_color(line, theme))
+                    .when_some(diff_line_bg(line, theme), |row, bg| row.bg(bg))
+                    .child(line.to_owned())
+            }))
+        } else {
+            let highlights = self.syntax_spans(theme);
+            if highlights.is_empty() {
+                body.child(text.to_owned())
+            } else {
+                body.child(StyledText::new(text.to_owned()).with_highlights(highlights))
+            }
+        }
+    }
+}
+
+/// A monospace block: plain, highlighted for its language, or coloured line by line as a diff.
+pub fn code_block(block: CodeBlock<'_>, theme: &Theme) -> AnyElement {
     let body = div()
         .flex()
         .flex_col()
@@ -523,85 +625,31 @@ pub fn code_block_selectable_lang(
         .text_size(Theme::TEXT_SM)
         .line_height(px(19.0))
         .text_color(theme.text);
-    if let Some((ctx, seg)) = select {
-        let base_highlights = if diff {
-            diff_highlights(text, theme)
-        } else {
-            xctx_ui::highlight_code(lang, text, theme)
-        };
-        let content = if base_highlights.is_empty() {
-            selectable_plain(seg, text.to_owned(), ctx, theme)
-        } else {
-            selectable_styled(
-                seg,
-                text.to_owned(),
-                base_highlights,
-                Vec::new(),
-                Vec::new(),
-                ctx,
-                theme,
-            )
-        };
-        body.child(content).into_any_element()
-    } else if diff {
-        body.children(text.lines().map(|line| {
-            let mut row = div()
-                .w_full()
-                .text_color(diff_line_color(line, theme))
-                .child(line.to_owned());
-            if let Some(bg) = diff_line_bg(line, theme) {
-                row = row.bg(bg);
-            }
-            row
-        }))
-        .into_any_element()
-    } else {
-        let highlights = xctx_ui::highlight_code(lang, text, theme);
-        if highlights.is_empty() {
-            body.child(text.to_owned()).into_any_element()
-        } else {
-            body.child(StyledText::new(text.to_owned()).with_highlights(highlights))
-                .into_any_element()
-        }
-    }
+    block.fill(body, theme).into_any_element()
 }
 
-/// A monospace code block with a Tern-style header bar showing `lang` and a one-click Copy button.
-pub fn code_block_with_copy(
-    lang: &str,
-    text: &str,
-    diff: bool,
-    copy_key: String,
-    copied: Option<&str>,
-    on_copy: CopyCallback,
-    theme: &Theme,
-) -> AnyElement {
-    code_block_with_copy_selectable(lang, text, diff, (copy_key, copied, on_copy), None, theme)
-}
-
-fn code_block_with_copy_selectable(
-    lang: &str,
-    text: &str,
-    diff: bool,
+/// A monospace code block with a Tern-style header bar showing `lang` and a one-click Copy button. The copy
+/// payload is the shared `text`, cloned only on click.
+fn code_block_with_copy(
+    block: CodeBlock<'_>,
+    text: &SharedString,
     copy: (String, Option<&str>, CopyCallback),
-    select: Option<(&SelectContext, SegmentId)>,
     theme: &Theme,
 ) -> AnyElement {
     let (copy_key, copied, on_copy) = copy;
-    let is_copied = copied == Some(copy_key.as_str());
+    let lang = block.lang;
     let label = if lang.trim().is_empty() {
-        if diff { "diff" } else { "code" }
+        if block.diff { "diff" } else { "code" }
     } else {
         lang.trim()
     };
     let line_count = text.lines().count();
     let meta_label: SharedString = if line_count > 1 {
-        format!("{label}  ·  {line_count} lines").into()
+        format!("{label}  ·  {}", plural(line_count, "line")).into()
     } else {
         label.to_owned().into()
     };
-    let payload = text.to_owned();
-    let selector = format!("omp-copy-{copy_key}");
+    let payload = text.clone();
     let header = div()
         .flex()
         .items_center()
@@ -626,20 +674,11 @@ fn code_block_with_copy_selectable(
                 .child(meta_label),
         )
         .child(
-            Button::new(
-                SharedString::from(format!("omp-code-copy-{copy_key}")),
-                if is_copied { "Copied" } else { "Copy" },
-            )
-            .icon(if is_copied {
-                IconName::Check
-            } else {
-                IconName::Copy
-            })
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .tooltip("Copy code block")
-            .selector(selector)
-            .on_click(move |_, _, cx| on_copy(copy_key.clone(), payload.clone(), cx)),
+            CopyButton::new(format!("omp-code-copy-{copy_key}"), copy_key.clone())
+                .labels("Copy", "Copied")
+                .tooltip("Copy code block")
+                .selector(format!("omp-copy-{copy_key}"))
+                .build(copied, on_copy, move || Some(payload.to_string())),
         );
     let body = div()
         .flex()
@@ -651,45 +690,6 @@ fn code_block_with_copy_selectable(
         .text_size(Theme::TEXT_SM)
         .line_height(px(19.0))
         .text_color(theme.text);
-    let body = if let Some((ctx, seg)) = select {
-        let base_highlights = if diff {
-            diff_highlights(text, theme)
-        } else {
-            xctx_ui::highlight_code(lang, text, theme)
-        };
-        let content = if base_highlights.is_empty() {
-            selectable_plain(seg, text.to_owned(), ctx, theme)
-        } else {
-            selectable_styled(
-                seg,
-                text.to_owned(),
-                base_highlights,
-                Vec::new(),
-                Vec::new(),
-                ctx,
-                theme,
-            )
-        };
-        body.child(content)
-    } else if diff {
-        body.children(text.lines().map(|line| {
-            let mut row = div()
-                .w_full()
-                .text_color(diff_line_color(line, theme))
-                .child(line.to_owned());
-            if let Some(bg) = diff_line_bg(line, theme) {
-                row = row.bg(bg);
-            }
-            row
-        }))
-    } else {
-        let highlights = xctx_ui::highlight_code(lang, text, theme);
-        if highlights.is_empty() {
-            body.child(text.to_owned())
-        } else {
-            body.child(StyledText::new(text.to_owned()).with_highlights(highlights))
-        }
-    };
     div()
         .flex()
         .flex_col()
@@ -700,48 +700,37 @@ fn code_block_with_copy_selectable(
         .border_color(theme.border_subtle.alpha(0.65))
         .overflow_hidden()
         .child(header)
-        .child(body)
+        .child(block.fill(body, theme))
         .into_any_element()
 }
 
-/// Draw parsed markdown as a column of blocks.
-pub fn render(blocks: &[MdBlock], theme: &Theme) -> AnyElement {
-    render_with_copy(blocks, "md", None, None, theme)
+/// What [`render`] needs besides the blocks.
+#[derive(Clone, Copy)]
+pub struct RenderOptions<'a> {
+    /// Prefix for code blocks' copy keys and selectors (`<scope>-code-<i>`).
+    pub scope: &'a str,
+    /// The copy key showing its "Copied" state, if any.
+    pub copied: Option<&'a str>,
+    /// Where code blocks keep their highlighting between renders, keyed by block index.
+    pub highlights: Option<&'a HighlightCache>,
 }
 
-/// Draw parsed markdown as a column of blocks, adding a header with a Copy button to fenced code blocks when
-/// `on_copy` is provided.
-pub fn render_with_copy(
+/// Draw parsed markdown as a column of blocks. Fenced code blocks get a header with a Copy button when
+/// `on_copy` is given; with `select` (the context, the transcript row, and the row's running segment counter)
+/// every block takes part in mouse-drag selection.
+pub fn render(
     blocks: &[MdBlock],
-    scope: &str,
-    copied: Option<&str>,
+    opts: RenderOptions<'_>,
     on_copy: Option<CopyCallback>,
+    select: Option<(&SelectContext, usize, &mut usize)>,
     theme: &Theme,
 ) -> AnyElement {
-    let mut seg_ix = 0usize;
-    render_inner(blocks, scope, copied, on_copy, None, 0, &mut seg_ix, theme)
-}
-
-/// Draw parsed markdown with copyable code block headers AND mouse-drag text selection across every block.
-pub fn render_selectable(
-    blocks: &[MdBlock],
-    scope: &str,
-    copied: Option<&str>,
-    on_copy: Option<CopyCallback>,
-    select: (&SelectContext, usize, &mut usize),
-    theme: &Theme,
-) -> AnyElement {
-    let (ctx, row_ix, seg_ix) = select;
-    render_inner(
-        blocks,
-        scope,
-        copied,
-        on_copy,
-        Some(ctx),
-        row_ix,
-        seg_ix,
-        theme,
-    )
+    let mut local_seg = 0usize;
+    let (ctx, row_ix, seg_ix) = match select {
+        Some((ctx, row, seg)) => (Some(ctx), row, seg),
+        None => (None, 0, &mut local_seg),
+    };
+    render_inner(blocks, opts, on_copy, ctx, row_ix, seg_ix, theme)
 }
 
 fn block_top_gap(prev: Option<&MdBlock>, curr: &MdBlock) -> gpui::Pixels {
@@ -758,11 +747,9 @@ fn block_top_gap(prev: Option<&MdBlock>, curr: &MdBlock) -> gpui::Pixels {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_inner(
     blocks: &[MdBlock],
-    scope: &str,
-    copied: Option<&str>,
+    opts: RenderOptions<'_>,
     on_copy: Option<CopyCallback>,
     select: Option<&SelectContext>,
     row_ix: usize,
@@ -776,12 +763,11 @@ fn render_inner(
             let gap = block_top_gap(i.checked_sub(1).and_then(|p| blocks.get(p)), block);
             let el = render_block(
                 block,
-                &format!("{scope}-code-{i}"),
-                copied,
+                i,
+                opts,
                 on_copy.clone(),
                 select,
-                row_ix,
-                seg_ix,
+                (row_ix, &mut *seg_ix),
                 theme,
             );
             if gap > px(0.0) {
@@ -803,15 +789,13 @@ fn render_inner(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_block(
     block: &MdBlock,
-    code_key: &str,
-    copied: Option<&str>,
+    index: usize,
+    opts: RenderOptions<'_>,
     on_copy: Option<CopyCallback>,
     select: Option<&SelectContext>,
-    row_ix: usize,
-    seg_ix: &mut usize,
+    (row_ix, seg_ix): (usize, &mut usize),
     theme: &Theme,
 ) -> AnyElement {
     match block {
@@ -864,16 +848,21 @@ fn render_block(
                 *seg_ix += 1;
                 (ctx, seg)
             });
+            let code = CodeBlock {
+                lang,
+                text,
+                diff: lang == "diff",
+                select: sel,
+                highlights: opts.highlights.map(|cache| (cache, index as u64)),
+            };
             match on_copy {
-                Some(cb) => code_block_with_copy_selectable(
-                    lang,
+                Some(cb) => code_block_with_copy(
+                    code,
                     text,
-                    lang == "diff",
-                    (code_key.to_owned(), copied, cb),
-                    sel,
+                    (format!("{}-code-{index}", opts.scope), opts.copied, cb),
                     theme,
                 ),
-                None => code_block_selectable(text, lang == "diff", sel, theme),
+                None => code_block(code, theme),
             }
         }
         MdBlock::Item {

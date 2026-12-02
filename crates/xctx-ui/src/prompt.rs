@@ -1,7 +1,8 @@
 //! A text input for the Home task prompt, also used for indexed folders and ship PR titles.
 //!
-//! [`PromptBuffer`] holds the text, caret and selection and does every edit; it needs no window, so it is tested
-//! directly. [`PromptInput`] is the GPUI view that draws a buffer and feeds it keys and clicks.
+//! `PromptBuffer` holds the text, caret and selection and does every edit (a keystroke maps to an `EditCommand`
+//! it applies); it needs no window, so it is tested directly. [`PromptInput`] is the GPUI view that draws a
+//! buffer, feeds it keys and clicks, and keeps only the clipboard, submit and cancel to itself.
 
 use std::ops::Range;
 
@@ -12,7 +13,7 @@ use gpui::{
     px, size,
 };
 
-use crate::dictation::Session;
+use crate::motion::{AnimationExt, SPRING_SMOOTH, SpringAnimation};
 use crate::theme::Theme;
 
 /// The text of a prompt with its caret and selection. Offsets are byte offsets into the text and always sit
@@ -20,7 +21,7 @@ use crate::theme::Theme;
 ///
 /// In single-line mode (the default) inserted line breaks become spaces; in multi-line mode they are kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PromptBuffer {
+pub(crate) struct PromptBuffer {
     text: String,
     cursor: usize,
     /// The other end of the selection; `None`, or equal to `cursor`, means nothing is selected.
@@ -52,14 +53,6 @@ impl PromptBuffer {
         Self::default()
     }
 
-    /// An empty buffer that keeps line breaks when `multiline` is true.
-    pub fn with_multiline(multiline: bool) -> Self {
-        Self {
-            multiline,
-            ..Self::default()
-        }
-    }
-
     /// Whether line breaks are kept.
     pub fn is_multiline(&self) -> bool {
         self.multiline
@@ -78,11 +71,6 @@ impl PromptBuffer {
     /// The text.
     pub fn text(&self) -> &str {
         &self.text
-    }
-
-    /// Whether the text is empty.
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
     }
 
     /// The caret's byte offset.
@@ -125,29 +113,6 @@ impl PromptBuffer {
         self.text.replace_range(range.clone(), text);
         self.cursor = range.start + text.len();
         self.anchor = None;
-    }
-
-    fn dictation_text(&self, text: &str, range: &Range<usize>) -> String {
-        let mut text = self.normalize(text.trim());
-        if text.is_empty() {
-            return text;
-        }
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        if self.text[..range.start].ends_with(word) && text.starts_with(word) {
-            text.insert(0, ' ');
-        }
-        if text.ends_with(word) && self.text[range.end..].starts_with(word) {
-            text.push(' ');
-        }
-        text
-    }
-
-    fn insert_dictation(&mut self, text: &str) {
-        let range = self.selection().unwrap_or(self.cursor..self.cursor);
-        let text = self.dictation_text(text, &range);
-        if !text.is_empty() {
-            self.replace_selection(&text);
-        }
     }
 
     /// Delete the selection, or the character before the caret.
@@ -223,6 +188,25 @@ impl PromptBuffer {
     pub fn select_all(&mut self) {
         self.anchor = Some(0);
         self.cursor = self.text.len();
+    }
+
+    /// Do the edit or caret move `command` asks for.
+    pub fn apply(&mut self, command: &EditCommand) {
+        match command {
+            EditCommand::Insert(text) => self.insert(text),
+            EditCommand::Newline => self.insert("\n"),
+            EditCommand::Backspace => self.backspace(),
+            EditCommand::DeleteWordBack => self.delete_word_back(),
+            EditCommand::DeleteToLineStart => self.delete_to_line_start(),
+            EditCommand::Delete => self.delete(),
+            EditCommand::Left { extend } => self.move_left(*extend),
+            EditCommand::Right { extend } => self.move_right(*extend),
+            EditCommand::WordLeft { extend } => self.move_word_left(*extend),
+            EditCommand::WordRight { extend } => self.move_word_right(*extend),
+            EditCommand::LineStart { extend } => self.move_line_start(*extend),
+            EditCommand::LineEnd { extend } => self.move_line_end(*extend),
+            EditCommand::SelectAll => self.select_all(),
+        }
     }
 
     /// Move the caret to `offset`, clamped to the text and moved back to a character boundary. With `extend`
@@ -346,13 +330,11 @@ pub enum PromptEvent {
     Cancel,
 }
 
-/// An edit or action a keystroke maps to.
+/// An edit or caret move a keystroke maps to, which [`PromptBuffer::apply`] does on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PromptCommand {
+pub(crate) enum EditCommand {
     Insert(String),
     Newline,
-    Submit,
-    Cancel,
     Backspace,
     DeleteWordBack,
     DeleteToLineStart,
@@ -364,6 +346,15 @@ enum PromptCommand {
     LineStart { extend: bool },
     LineEnd { extend: bool },
     SelectAll,
+}
+
+/// What a keystroke asks of the input: an edit of the buffer, or something the view does (it owns the clipboard
+/// and the events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PromptCommand {
+    Edit(EditCommand),
+    Submit,
+    Cancel,
     Copy,
     Cut,
     Paste,
@@ -371,14 +362,15 @@ enum PromptCommand {
 
 /// The command for `keystroke`, or `None` to let the key go on to the app's bindings.
 fn command_for(keystroke: &Keystroke, multiline: bool) -> Option<PromptCommand> {
-    use PromptCommand::*;
+    use EditCommand::*;
+    use PromptCommand::{Cancel, Copy, Cut, Edit, Paste, Submit};
     let m = keystroke.modifiers;
     let extend = m.shift;
     let plain = !m.platform && !m.control && !m.alt;
-    let command = match keystroke.key.as_str() {
+    let edit = match keystroke.key.as_str() {
         "enter" if multiline && m.shift && !m.platform && !m.control => Newline,
-        "enter" if !m.control && !m.alt => Submit,
-        "escape" if plain && !m.shift => Cancel,
+        "enter" if !m.control && !m.alt => return Some(Submit),
+        "escape" if plain && !m.shift => return Some(Cancel),
         "backspace" if m.platform => DeleteToLineStart,
         "backspace" if m.alt => DeleteWordBack,
         "backspace" if !m.control => Backspace,
@@ -394,9 +386,9 @@ fn command_for(keystroke: &Keystroke, multiline: bool) -> Option<PromptCommand> 
         "a" if m.control && !m.platform && !m.alt => LineStart { extend },
         "e" if m.control && !m.platform && !m.alt => LineEnd { extend },
         "a" if m.platform && !m.control && !m.alt && !m.shift => SelectAll,
-        "c" if m.platform && !m.control && !m.alt && !m.shift => Copy,
-        "x" if m.platform && !m.control && !m.alt && !m.shift => Cut,
-        "v" if m.platform && !m.control && !m.alt && !m.shift => Paste,
+        "c" if m.platform && !m.control && !m.alt && !m.shift => return Some(Copy),
+        "x" if m.platform && !m.control && !m.alt && !m.shift => return Some(Cut),
+        "v" if m.platform && !m.control && !m.alt && !m.shift => return Some(Paste),
         _ if m.platform || m.control || m.function => return None,
         _ => {
             let typed = keystroke.key_char.as_ref()?;
@@ -406,7 +398,7 @@ fn command_for(keystroke: &Keystroke, multiline: bool) -> Option<PromptCommand> 
             Insert(typed.clone())
         }
     };
-    Some(command)
+    Some(Edit(edit))
 }
 
 /// A text input view. Create it with `cx.new(|cx| PromptInput::new(cx).placeholder("..."))`, subscribe to its
@@ -426,9 +418,6 @@ pub struct PromptInput {
     borderless: bool,
     /// Whether the input uses body-sized text and compact vertical padding.
     compact: bool,
-    dictation_allowed: Option<fn(&str) -> bool>,
-    pub(crate) dictation: Option<Session>,
-    pub(crate) dictation_error: Option<SharedString>,
 }
 
 impl EventEmitter<PromptEvent> for PromptInput {}
@@ -450,9 +439,6 @@ impl PromptInput {
             submit_blank: false,
             borderless: false,
             compact: false,
-            dictation_allowed: None,
-            dictation: None,
-            dictation_error: None,
         }
     }
 
@@ -488,17 +474,6 @@ impl PromptInput {
         self
     }
 
-    /// Enable dictation for this composer when its current draft matches `allowed`.
-    pub fn dictation(mut self, allowed: fn(&str) -> bool) -> Self {
-        self.dictation_allowed = Some(allowed);
-        self
-    }
-
-    pub(crate) fn allows_dictation(&self) -> bool {
-        self.dictation_allowed
-            .is_some_and(|allowed| allowed(self.value()))
-    }
-
     /// Change the placeholder.
     pub fn set_placeholder(
         &mut self,
@@ -514,63 +489,30 @@ impl PromptInput {
         self.buffer.text()
     }
 
-    /// The buffer, for the caret and selection.
-    pub fn buffer(&self) -> &PromptBuffer {
-        &self.buffer
-    }
-
     /// Replace the text, with the caret at its end.
     pub fn set_value(&mut self, value: &str, cx: &mut Context<Self>) {
-        self.cancel_dictation(cx);
-        self.dictation_error = None;
         self.buffer.set_text(value);
+        cx.notify();
+    }
+
+    /// Select all of the text, such as when an address field is clicked to be edited.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.buffer.select_all();
         cx.notify();
     }
 
     /// Remove all text.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.cancel_dictation(cx);
-        self.dictation_error = None;
         self.buffer.clear();
         cx.notify();
     }
 
-    pub(crate) fn commit_dictation(&mut self, text: &str) {
-        self.buffer.insert_dictation(text);
-    }
-
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
-        let modifiers = key.modifiers;
-        if key.key == "m"
-            && modifiers.platform
-            && modifiers.shift
-            && !modifiers.alt
-            && !modifiers.control
-            && !event.is_held
-            && self.toggle_dictation(window, cx)
-        {
-            cx.stop_propagation();
-            return;
-        }
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(command) = command_for(&event.keystroke, self.buffer.is_multiline()) else {
             return;
         };
         if !matches!(command, PromptCommand::Copy) {
             cx.stop_propagation();
-        }
-        if self.is_dictating() {
-            match command {
-                PromptCommand::Submit => return,
-                PromptCommand::Cancel => {
-                    self.cancel_dictation(cx);
-                    return;
-                }
-                PromptCommand::Copy => {}
-                _ => {
-                    self.cancel_dictation(cx);
-                }
-            }
         }
         match command {
             PromptCommand::Submit => {
@@ -601,21 +543,8 @@ impl PromptInput {
                     self.buffer.insert(&text);
                 }
             }
-            PromptCommand::Insert(text) => self.buffer.insert(&text),
-            PromptCommand::Newline => self.buffer.insert("\n"),
-            PromptCommand::Backspace => self.buffer.backspace(),
-            PromptCommand::DeleteWordBack => self.buffer.delete_word_back(),
-            PromptCommand::DeleteToLineStart => self.buffer.delete_to_line_start(),
-            PromptCommand::Delete => self.buffer.delete(),
-            PromptCommand::Left { extend } => self.buffer.move_left(extend),
-            PromptCommand::Right { extend } => self.buffer.move_right(extend),
-            PromptCommand::WordLeft { extend } => self.buffer.move_word_left(extend),
-            PromptCommand::WordRight { extend } => self.buffer.move_word_right(extend),
-            PromptCommand::LineStart { extend } => self.buffer.move_line_start(extend),
-            PromptCommand::LineEnd { extend } => self.buffer.move_line_end(extend),
-            PromptCommand::SelectAll => self.buffer.select_all(),
+            PromptCommand::Edit(edit) => self.buffer.apply(&edit),
         }
-        self.dictation_error = None;
         cx.notify();
     }
 }
@@ -624,12 +553,13 @@ impl Render for PromptInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let focused = self.focus_handle.is_focused(window);
+        let borderless = self.borderless;
         let caret_color = theme.accent;
         let line_height = window.line_height();
 
-        let mut draft = self.buffer.text.clone();
-        let mut cursor = self.buffer.cursor();
-        let mut highlight = self.buffer.selection().map(|range| {
+        let draft = self.buffer.text.clone();
+        let cursor = self.buffer.cursor();
+        let highlight = self.buffer.selection().map(|range| {
             (
                 range,
                 HighlightStyle {
@@ -638,24 +568,6 @@ impl Render for PromptInput {
                 },
             )
         });
-        let mut map_offset = None;
-        if let Some(session) = &self.dictation {
-            let range = self.buffer.selection().unwrap_or(cursor..cursor);
-            let text = self.buffer.dictation_text(&session.preview, &range);
-            if !text.is_empty() {
-                let end = range.start + text.len();
-                draft.replace_range(range.clone(), &text);
-                cursor = range.start;
-                map_offset = Some((range.start, range.end, end));
-                highlight = Some((
-                    range.start..end,
-                    HighlightStyle {
-                        color: Some(theme.text_muted),
-                        ..HighlightStyle::default()
-                    },
-                ));
-            }
-        }
         let body = if draft.is_empty() {
             div()
                 .relative()
@@ -676,11 +588,6 @@ impl Render for PromptInput {
         } else {
             let text = StyledText::new(draft).with_highlights(highlight);
             let layout = text.layout().clone();
-            let original_offset = move |index| match map_offset {
-                Some((start, _, end)) if (start..end).contains(&index) => start,
-                Some((_, original_end, end)) if index >= end => original_end + (index - end),
-                _ => index,
-            };
             let view = cx.entity().downgrade();
             let overlay = canvas(
                 |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -705,8 +612,7 @@ impl Render for PromptInput {
                         let extend = event.modifiers.shift;
                         down_view
                             .update(cx, |this, cx| {
-                                this.cancel_dictation(cx);
-                                this.buffer.set_cursor(original_offset(index), extend);
+                                this.buffer.set_cursor(index, extend);
                                 this.selecting = true;
                                 cx.notify();
                             })
@@ -723,8 +629,7 @@ impl Render for PromptInput {
                         move_view
                             .update(cx, |this, cx| {
                                 if this.selecting {
-                                    this.cancel_dictation(cx);
-                                    this.buffer.set_cursor(original_offset(index), true);
+                                    this.buffer.set_cursor(index, true);
                                     cx.notify();
                                 }
                             })
@@ -745,6 +650,10 @@ impl Render for PromptInput {
                 .relative()
                 .w_full()
                 .text_color(theme.text)
+                // A one-line input stays one line; what does not fit is clipped.
+                .when(!self.buffer.is_multiline(), |body| {
+                    body.whitespace_nowrap().overflow_hidden()
+                })
                 .child(text)
                 .child(overlay)
         };
@@ -770,7 +679,6 @@ impl Render for PromptInput {
                     .px(Theme::SPACE_3)
                     .rounded(Theme::RADIUS_MD)
                     .border_1()
-                    .border_color(theme.outline(focused))
                     .bg(theme.raised)
             })
             .py(if self.compact {
@@ -785,12 +693,22 @@ impl Render for PromptInput {
             })
             .cursor_text()
             .child(body)
-            .children(self.dictation_error.clone().map(|error| {
-                div()
-                    .text_size(Theme::TEXT_XS)
-                    .text_color(theme.danger)
-                    .child(error)
-            }))
+            .with_spring(
+                "prompt-focus-ring",
+                SpringAnimation::new(SPRING_SMOOTH).to(focused),
+                move |input, phase| {
+                    if borderless {
+                        return input;
+                    }
+                    // The outline cross-fades to the accent and a soft glow blooms around it.
+                    let glow = phase.interpolate_clamped(0.0_f32, 1.0);
+                    input
+                        .border_color(phase.interpolate_clamped(theme.border, theme.accent))
+                        .when(glow > 0.01, |input| {
+                            input.shadow(vec![Theme::glow(theme.accent_glow().opacity(glow), glow)])
+                        })
+                },
+            )
     }
 }
 
@@ -817,25 +735,12 @@ mod tests {
     }
 
     #[test]
-    fn dictation_preserves_the_draft_around_a_utf8_selection() {
-        let mut b = buffer("fixékeep");
-        b.set_cursor(3, false);
-        b.set_cursor(5, true);
-        b.insert_dictation(" \u{7} ");
-        assert_eq!(b.selection(), Some(3..5));
-        b.insert_dictation("the API");
-        assert_eq!(
-            (b.text(), b.cursor(), b.selection()),
-            ("fix the API keep", 12, None)
-        );
-    }
-
-    #[test]
     fn single_line_turns_breaks_into_spaces_and_drops_controls() {
         let mut b = PromptBuffer::new();
         b.insert("a\nb\r\nc\u{7}d");
         assert_eq!(b.text(), "a b cd");
-        let mut m = PromptBuffer::with_multiline(true);
+        let mut m = PromptBuffer::new();
+        m.set_multiline(true);
         m.insert("a\r\nb\rc");
         assert_eq!(m.text(), "a\nb\nc");
         m.set_multiline(false);
@@ -920,7 +825,8 @@ mod tests {
 
     #[test]
     fn home_and_end_work_per_line() {
-        let mut b = PromptBuffer::with_multiline(true);
+        let mut b = PromptBuffer::new();
+        b.set_multiline(true);
         b.insert("one\ntwo\nthree");
         b.set_cursor(5, false);
         b.move_line_start(false);
@@ -949,7 +855,7 @@ mod tests {
         b.select_all();
         b.clear();
         assert_eq!((b.text(), b.cursor(), b.selection()), ("", 0, None));
-        assert!(b.is_empty());
+        assert!(b.text().is_empty());
     }
 
     fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
@@ -975,22 +881,26 @@ mod tests {
             ..none
         };
         let alt = Modifiers { alt: true, ..none };
-        use PromptCommand::*;
+        use EditCommand::*;
+        use PromptCommand::{Cancel, Copy, Edit, Paste, Submit};
         assert_eq!(command_for(&key("enter", None, none), false), Some(Submit));
         assert_eq!(command_for(&key("enter", None, shift), false), Some(Submit));
-        assert_eq!(command_for(&key("enter", None, shift), true), Some(Newline));
+        assert_eq!(
+            command_for(&key("enter", None, shift), true),
+            Some(Edit(Newline))
+        );
         assert_eq!(command_for(&key("escape", None, none), false), Some(Cancel));
         assert_eq!(
             command_for(&key("backspace", None, alt), false),
-            Some(DeleteWordBack)
+            Some(Edit(DeleteWordBack))
         );
         assert_eq!(
             command_for(&key("backspace", None, cmd()), false),
-            Some(DeleteToLineStart)
+            Some(Edit(DeleteToLineStart))
         );
         assert_eq!(
             command_for(&key("left", None, cmd()), false),
-            Some(LineStart { extend: false })
+            Some(Edit(LineStart { extend: false }))
         );
         assert_eq!(
             command_for(
@@ -1004,22 +914,104 @@ mod tests {
                 ),
                 false
             ),
-            Some(LineEnd { extend: true })
+            Some(Edit(LineEnd { extend: true }))
         );
         assert_eq!(
             command_for(&key("left", None, alt), false),
-            Some(WordLeft { extend: false })
+            Some(Edit(WordLeft { extend: false }))
         );
-        assert_eq!(command_for(&key("a", None, cmd()), false), Some(SelectAll));
+        assert_eq!(
+            command_for(&key("a", None, cmd()), false),
+            Some(Edit(SelectAll))
+        );
         assert_eq!(command_for(&key("v", None, cmd()), false), Some(Paste));
         assert_eq!(command_for(&key("c", None, cmd()), false), Some(Copy));
         assert_eq!(
             command_for(&key("e", Some("é"), alt), false),
-            Some(Insert("é".to_owned()))
+            Some(Edit(Insert("é".to_owned())))
         );
         assert_eq!(
             command_for(&key("space", Some(" "), none), false),
-            Some(Insert(" ".to_owned()))
+            Some(Edit(Insert(" ".to_owned())))
+        );
+    }
+
+    /// Feed `keys` through the same mapping the view uses, applying the edits to `buffer`. Returns the
+    /// commands the view would handle itself (submit, cancel, clipboard).
+    fn type_keys(buffer: &mut PromptBuffer, keys: &[Keystroke]) -> Vec<PromptCommand> {
+        let mut view_commands = Vec::new();
+        for keystroke in keys {
+            match command_for(keystroke, buffer.is_multiline()) {
+                Some(PromptCommand::Edit(edit)) => buffer.apply(&edit),
+                Some(other) => view_commands.push(other),
+                None => {}
+            }
+        }
+        view_commands
+    }
+
+    #[test]
+    fn the_keyboard_path_edits_the_buffer_without_a_window() {
+        let none = Modifiers::default();
+        let alt = Modifiers { alt: true, ..none };
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        let typed = |c: &str| key(c, Some(c), none);
+        let mut b = PromptBuffer::new();
+        let rest = type_keys(
+            &mut b,
+            &[
+                typed("f"),
+                typed("i"),
+                typed("x"),
+                key("space", Some(" "), none),
+                typed("b"),
+                typed("u"),
+                typed("g"),
+                key("backspace", None, alt),
+                typed("y"),
+                key("left", None, shift),
+                key("backspace", None, none),
+                key("left", None, cmd()),
+                key("delete", None, none),
+                key("enter", None, none),
+            ],
+        );
+        assert_eq!(b.text(), "ix ");
+        assert_eq!(b.cursor(), 0);
+        assert_eq!(rest, [PromptCommand::Submit]);
+
+        let mut m = PromptBuffer::new();
+        m.set_multiline(true);
+        type_keys(&mut m, &[typed("a"), key("enter", None, shift), typed("b")]);
+        assert_eq!(m.text(), "a\nb");
+        type_keys(&mut m, &[key("a", None, cmd()), typed("z")]);
+        assert_eq!(m.text(), "z");
+    }
+
+    #[test]
+    fn apply_does_each_edit() {
+        let mut b = buffer("one two");
+        b.apply(&EditCommand::WordLeft { extend: true });
+        assert_eq!(b.selected_text(), Some("two"));
+        b.apply(&EditCommand::Insert("2".to_owned()));
+        assert_eq!(b.text(), "one 2");
+        b.apply(&EditCommand::LineStart { extend: false });
+        b.apply(&EditCommand::WordRight { extend: false });
+        b.apply(&EditCommand::DeleteToLineStart);
+        assert_eq!(b.text(), " 2");
+        b.apply(&EditCommand::LineEnd { extend: false });
+        b.apply(&EditCommand::Left { extend: false });
+        b.apply(&EditCommand::Delete);
+        assert_eq!(b.text(), " ");
+        b.apply(&EditCommand::Right { extend: false });
+        b.apply(&EditCommand::Newline);
+        assert_eq!(
+            b.text(),
+            "  ",
+            "a single-line buffer turns a line break into a space"
         );
     }
 

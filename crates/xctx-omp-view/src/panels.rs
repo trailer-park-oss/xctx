@@ -8,42 +8,41 @@
 //!   reply, Compact, Fork, and New session.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui::{AnyElement, App, Entity, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Entity, FontWeight, Hsla, SharedString, div, prelude::*, px};
 use serde_json::Value;
-use xctx_omp::{BtwRecord, SessionModel, Subagent, TodoPhase};
+use xctx_omp::{BtwStatus, SessionModel, Subagent, SubagentStatus, TodoPhase, TodoStatus};
 use xctx_ui::{
     Badge, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, PromptInput, Theme, Tone,
 };
 
-use crate::changes::{CopyCallback, VoidCallback};
+use crate::callbacks::{CopyCallback, VoidCallback};
 use crate::hud::{compact_tokens, cost_label, format_elapsed};
 use crate::intent::OmpIntent;
 use crate::markdown;
+use crate::transcript::{
+    format_transcript_markdown, has_assistant_reply, last_assistant_reply, transcript_has_markdown,
+};
+use crate::widgets::{CopyButton, plural};
 
-/// Callback invoked to refresh the pane's list of persisted sessions from disk.
-pub type SessionsRefresher = Rc<dyn Fn(&mut App)>;
+use xctx_ui::motion::{AnimationExt, SPRING_BOUNCY, lerp_unclamped, spring_animation};
 
-/// Callback invoked when the user asks to open a new independent agent session side-by-side.
-pub type SplitAgentHandler = Rc<dyn Fn(&mut Window, &mut App)>;
-
-/// One persisted session available to view or switch to in an [`crate::OmpView`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionEntry {
-    /// Session id.
-    pub id: SharedString,
-    /// Full path to the `.jsonl` file passed to [`OmpIntent::SwitchSession`].
-    pub path: SharedString,
-    /// Display title (explicit title, else first prompt snippet, else short id).
-    pub title: SharedString,
-    /// Optional first user prompt preview when distinct from `title`.
-    pub preview: Option<SharedString>,
-    /// Number of user and assistant turns recorded in this session.
-    pub message_count: usize,
-    /// Short human-readable timestamp (e.g. `"2m ago"`, `"Nov 26"`).
-    pub updated_label: SharedString,
-    /// Whether this session is currently active in the pane.
-    pub active: bool,
+/// Wrap a panel root so it springs in from `from_px` below (positive) or above (negative) its place, fading
+/// in with a slight overshoot. Only visual (`top` offset, opacity): layout and input are live from frame 0.
+/// The animation is keyed by `id` and plays once per mount; re-renders of the same panel never replay it,
+/// and reduced motion snaps to the final state.
+pub(crate) fn slide_in<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: &'static str,
+    from_px: f32,
+) -> AnyElement {
+    el.with_animation(id, spring_animation(SPRING_BOUNCY), move |el, v| {
+        el.relative()
+            .top(px(lerp_unclamped(from_px, 0.0, v)))
+            .opacity(v.clamp(0.0, 1.0))
+    })
+    .into_any_element()
 }
 
 pub(crate) type SelectSubagent = Rc<dyn Fn(Option<String>, &mut App)>;
@@ -73,11 +72,11 @@ pub fn todos_markdown(phases: &[TodoPhase]) -> String {
             out.push_str(&format!("## {}\n", phase.name.trim()));
         }
         for task in &phase.tasks {
-            let box_mark = match task.status.as_str() {
-                "completed" => "[x]",
-                "in_progress" => "[-]",
-                "abandoned" => "[~]",
-                _ => "[ ]",
+            let box_mark = match task.status {
+                TodoStatus::Completed => "[x]",
+                TodoStatus::InProgress => "[-]",
+                TodoStatus::Abandoned => "[~]",
+                TodoStatus::Pending | TodoStatus::Other(_) => "[ ]",
             };
             out.push_str(&format!("- {box_mark} {}\n", task.content));
         }
@@ -87,30 +86,33 @@ pub fn todos_markdown(phases: &[TodoPhase]) -> String {
 
 /// Whether `subagent` is currently active (can be cancelled or steered).
 pub fn subagent_is_active(subagent: &Subagent) -> bool {
-    matches!(subagent.status.as_str(), "started" | "running")
+    subagent.status.is_active()
 }
 
-fn subagent_tone(status: &str) -> Tone {
-    match status {
-        "started" | "running" => Tone::Accent,
-        "completed" => Tone::Success,
-        "failed" | "aborted" => Tone::Danger,
-        _ => Tone::Neutral,
+fn subagent_tone(status: &SubagentStatus) -> Tone {
+    if status.is_active() {
+        Tone::Accent
+    } else if status.is_failure() {
+        Tone::Danger
+    } else if *status == SubagentStatus::Completed {
+        Tone::Success
+    } else {
+        Tone::Neutral
     }
 }
 
-fn subagent_dot(status: &str, theme: &Theme) -> Hsla {
-    match status {
-        "started" | "running" => theme.accent,
-        "completed" => theme.success,
-        "failed" | "aborted" => theme.danger,
+fn subagent_dot(status: &SubagentStatus, theme: &Theme) -> Hsla {
+    match subagent_tone(status) {
+        Tone::Accent => theme.accent,
+        Tone::Success => theme.success,
+        Tone::Danger => theme.danger,
         _ => theme.text_subtle,
     }
 }
 
 /// Inputs for rendering the Subagent Tray & Peek drawer.
 pub(crate) struct SubagentTrayProps<'a> {
-    pub session: &'a SessionModel,
+    pub session: &'a Arc<SessionModel>,
     pub selected: Option<&'a str>,
     pub steer_input: Entity<PromptInput>,
     pub copied: Option<&'a str>,
@@ -251,8 +253,8 @@ pub(crate) fn render_subagent_tray(props: SubagentTrayProps<'_>, theme: &Theme) 
                                 .text_size(Theme::TEXT_XS)
                                 .text_color(theme.text_subtle)
                                 .child(format!(
-                                    "{} tools · {} · {elapsed}",
-                                    sub.tool_count,
+                                    "{} · {} · {elapsed}",
+                                    plural(sub.tool_count as usize, "tool"),
                                     compact_tokens(sub.tokens)
                                 )),
                         ),
@@ -283,11 +285,19 @@ pub(crate) fn render_subagent_tray(props: SubagentTrayProps<'_>, theme: &Theme) 
         .selected
         .and_then(|id| props.session.subagents.get(id))
         .map(|sub| {
-            let output_text = sub.recent_output.join("\n");
-            let has_output = !output_text.trim().is_empty();
-            let copy_key = format!("subagent-{}", sub.id);
-            let copied = props.copied == Some(copy_key.as_str());
-            let on_copy = props.on_copy.clone();
+            let has_output = sub.recent_output.iter().any(|line| !line.trim().is_empty());
+            let copy_session = props.session.clone();
+            let copy_id = sub.id.clone();
+            let copy_output =
+                CopyButton::new("omp-subagent-copy-output", format!("subagent-{}", sub.id))
+                    .labels("Copy output", "Copied")
+                    .selector("omp-subagent-copy-output")
+                    .build(props.copied, props.on_copy.clone(), move || {
+                        copy_session
+                            .subagents
+                            .get(&copy_id)
+                            .map(|sub| sub.recent_output.join("\n"))
+                    });
             let active = subagent_is_active(sub);
             let steer_input = props.steer_input.clone();
             let steer_input_send = props.steer_input.clone();
@@ -323,26 +333,8 @@ pub(crate) fn render_subagent_tray(props: SubagentTrayProps<'_>, theme: &Theme) 
                                     sub.task.clone()
                                 }),
                         )
-                        .child(Badge::new(sub.status.clone()).tone(subagent_tone(&sub.status)))
-                        .when(has_output, |row| {
-                            row.child(
-                                Button::new(
-                                    "omp-subagent-copy-output",
-                                    if copied { "Copied" } else { "Copy output" },
-                                )
-                                .icon(if copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Compact)
-                                .selector("omp-subagent-copy-output")
-                                .on_click(move |_, _, cx| {
-                                    on_copy(copy_key.clone(), output_text.clone(), cx);
-                                }),
-                            )
-                        }),
+                        .child(Badge::new(sub.status.to_string()).tone(subagent_tone(&sub.status)))
+                        .when(has_output, |row| row.child(copy_output)),
                 )
                 .when(has_output, |col| {
                     col.child(
@@ -405,38 +397,42 @@ pub(crate) fn render_subagent_tray(props: SubagentTrayProps<'_>, theme: &Theme) 
                 })
         });
 
-    div()
-        .debug_selector(|| "omp-subagent-tray".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.glass(theme.raised, 0.54))
-        .child(header)
-        .child(rows)
-        .children(peek)
-        .into_any_element()
+    slide_in(
+        div()
+            .debug_selector(|| "omp-subagent-tray".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.glass(theme.raised, 0.54))
+            .child(header)
+            .child(rows)
+            .children(peek),
+        "omp-subagent-tray-enter",
+        14.0,
+    )
 }
 
-fn btw_tone(status: &str) -> Tone {
+fn btw_tone(status: &BtwStatus) -> Tone {
     match status {
-        "running" => Tone::Accent,
-        "done" => Tone::Success,
-        "error" => Tone::Danger,
-        _ => Tone::Neutral,
+        BtwStatus::Running => Tone::Accent,
+        BtwStatus::Done => Tone::Success,
+        BtwStatus::Error => Tone::Danger,
+        BtwStatus::Cancelled | BtwStatus::Other(_) => Tone::Neutral,
     }
 }
 
 /// Render the collapsible Side Questions (`btw`) panel above the dock.
 pub(crate) fn render_btw_panel(
-    records: &[BtwRecord],
+    session: &Arc<SessionModel>,
     copied: Option<&str>,
     on_copy: CopyCallback,
     on_close: Rc<dyn Fn(&mut App)>,
     theme: &Theme,
 ) -> AnyElement {
+    let records = &session.btw;
     let header = div()
         .flex()
         .items_center()
@@ -474,12 +470,15 @@ pub(crate) fn render_btw_panel(
         .overflow_y_scroll()
         .p(Theme::SPACE_2)
         .children(records.iter().enumerate().rev().map(|(i, rec)| {
-            let copy_key = format!("btw-{i}");
-            let is_copied = copied == Some(copy_key.as_str());
-            let on_copy_btn = on_copy.clone();
-            let answer_text = rec.answer.clone();
-            let has_answer = !answer_text.trim().is_empty();
+            let has_answer = !rec.answer.trim().is_empty();
             let parsed = has_answer.then(|| markdown::parse(&rec.answer));
+            let copy_session = session.clone();
+            let copy_btn = CopyButton::new(("omp-btw-copy", i), format!("btw-{i}"))
+                .labels("Copy", "Copied")
+                .selector(format!("omp-btw-copy-{i}"))
+                .build(copied, on_copy.clone(), move || {
+                    copy_session.btw.get(i).map(|rec| rec.answer.clone())
+                });
 
             div()
                 .debug_selector(move || format!("omp-btw-card-{i}"))
@@ -506,40 +505,26 @@ pub(crate) fn render_btw_panel(
                                 .text_color(theme.text)
                                 .child(format!("? {}", rec.question)),
                         )
-                        .child(Badge::new(rec.status.clone()).tone(btw_tone(&rec.status)))
-                        .when(has_answer, |row| {
-                            row.child(
-                                Button::new(
-                                    ("omp-btw-copy", i),
-                                    if is_copied { "Copied" } else { "Copy" },
-                                )
-                                .icon(if is_copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                })
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Compact)
-                                .selector(format!("omp-btw-copy-{i}"))
-                                .on_click(move |_, _, cx| {
-                                    on_copy_btn(copy_key.clone(), answer_text.clone(), cx);
-                                }),
-                            )
-                        }),
+                        .child(Badge::new(rec.status.to_string()).tone(btw_tone(&rec.status)))
+                        .when(has_answer, |row| row.child(copy_btn)),
                 )
                 .child(match &parsed {
-                    Some(blocks) => markdown::render_with_copy(
+                    Some(blocks) => markdown::render(
                         blocks,
-                        &format!("btw-{i}"),
-                        copied,
+                        markdown::RenderOptions {
+                            scope: &format!("btw-{i}"),
+                            copied,
+                            highlights: None,
+                        },
                         Some(on_copy.clone()),
+                        None,
                         theme,
                     ),
                     None => div()
                         .text_size(Theme::TEXT_SM)
                         .italic()
                         .text_color(theme.text_subtle)
-                        .child(if rec.status == "running" {
+                        .child(if rec.status.is_active() {
                             "Thinking…"
                         } else {
                             "No answer."
@@ -548,30 +533,36 @@ pub(crate) fn render_btw_panel(
                 })
         }));
 
-    div()
-        .debug_selector(|| "omp-btw-panel".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.glass(theme.raised, 0.54))
-        .child(header)
-        .child(cards)
-        .into_any_element()
+    slide_in(
+        div()
+            .debug_selector(|| "omp-btw-panel".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.glass(theme.raised, 0.54))
+            .child(header)
+            .child(cards),
+        "omp-btw-panel-enter",
+        14.0,
+    )
 }
 
 /// Render the expandable Todo Checklist drawer above the dock.
 pub(crate) fn render_todo_drawer(
-    phases: &[TodoPhase],
+    session: &Arc<SessionModel>,
     copied: Option<&str>,
     on_copy: CopyCallback,
     on_close: Rc<dyn Fn(&mut App)>,
     theme: &Theme,
 ) -> AnyElement {
-    let md = todos_markdown(phases);
-    let is_copied = copied == Some("todos");
+    let phases = &session.todos;
+    let has_markdown = phases
+        .iter()
+        .any(|phase| !phase.name.trim().is_empty() || !phase.tasks.is_empty());
+    let copy_session = session.clone();
     let header = div()
         .flex()
         .items_center()
@@ -590,18 +581,14 @@ pub(crate) fn render_todo_drawer(
         )
         .child(div().flex_1())
         .child(
-            Button::new("omp-todo-copy", if is_copied { "Copied" } else { "Copy" })
-                .icon(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .disabled(md.is_empty())
+            CopyButton::new("omp-todo-copy", "todos")
+                .labels("Copy", "Copied")
+                .disabled(!has_markdown)
                 .tooltip("Copy tasks as Markdown checklist")
                 .selector("omp-todo-copy")
-                .on_click(move |_, _, cx| on_copy("todos".to_owned(), md.clone(), cx)),
+                .build(copied, on_copy, move || {
+                    Some(todos_markdown(&copy_session.todos))
+                }),
         )
         .child(
             Button::new("omp-todo-close", "")
@@ -638,11 +625,13 @@ pub(crate) fn render_todo_drawer(
                     )
                 })
                 .children(phase.tasks.iter().map(|task| {
-                    let (marker, color, muted) = match task.status.as_str() {
-                        "completed" => ("✓", theme.success, true),
-                        "in_progress" => ("●", theme.warning, false),
-                        "abandoned" => ("×", theme.text_subtle, true),
-                        _ => ("○", theme.text_subtle, false),
+                    let (marker, color, muted) = match task.status {
+                        TodoStatus::Completed => ("✓", theme.success, true),
+                        TodoStatus::InProgress => ("●", theme.warning, false),
+                        TodoStatus::Abandoned => ("×", theme.text_subtle, true),
+                        TodoStatus::Pending | TodoStatus::Other(_) => {
+                            ("○", theme.text_subtle, false)
+                        }
                     };
                     div()
                         .flex()
@@ -666,25 +655,26 @@ pub(crate) fn render_todo_drawer(
                 }))
         }));
 
-    div()
-        .debug_selector(|| "omp-todo-drawer".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .border_t_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.glass(theme.raised, 0.54))
-        .child(header)
-        .child(list)
-        .into_any_element()
+    slide_in(
+        div()
+            .debug_selector(|| "omp-todo-drawer".to_owned())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.glass(theme.raised, 0.54))
+            .child(header)
+            .child(list),
+        "omp-todo-drawer-enter",
+        14.0,
+    )
 }
 
 /// Inputs for rendering the Session Info & Actions drawer.
 pub(crate) struct SessionInfoProps<'a> {
-    pub session: &'a SessionModel,
-    pub transcript_text: String,
-    pub last_reply: Option<String>,
+    pub session: &'a Arc<SessionModel>,
     pub rename_input: Entity<PromptInput>,
     pub rename_value: &'a str,
     pub copied: Option<&'a str>,
@@ -703,7 +693,6 @@ pub(crate) fn render_session_info(props: SessionInfoProps<'_>, theme: &Theme) ->
                   copy_key: Option<&'static str>,
                   copy_val: Option<String>,
                   on_copy: CopyCallback| {
-        let is_copied = copy_key.is_some_and(|k| props.copied == Some(k));
         div()
             .flex()
             .items_center()
@@ -728,19 +717,10 @@ pub(crate) fn render_session_info(props: SessionInfoProps<'_>, theme: &Theme) ->
                     .child(value),
             )
             .children(copy_key.zip(copy_val).map(|(key, val)| {
-                Button::new(
-                    SharedString::from(format!("omp-info-copy-{key}")),
-                    if is_copied { "Copied" } else { "Copy" },
-                )
-                .icon(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .selector(format!("omp-info-copy-{key}"))
-                .on_click(move |_, _, cx| on_copy(key.to_owned(), val.clone(), cx))
+                CopyButton::new(SharedString::from(format!("omp-info-copy-{key}")), key)
+                    .labels("Copy", "Copied")
+                    .selector(format!("omp-info-copy-{key}"))
+                    .build(props.copied, on_copy, move || Some(val.clone()))
             }))
     };
 
@@ -764,15 +744,26 @@ pub(crate) fn render_session_info(props: SessionInfoProps<'_>, theme: &Theme) ->
         )
     });
 
-    let has_transcript = !props.transcript_text.trim().is_empty();
-    let transcript_text = props.transcript_text;
-    let copied_transcript = props.copied == Some("transcript");
-    let on_copy_transcript = props.on_copy.clone();
-
-    let last_reply = props.last_reply;
-    let has_reply = last_reply.is_some();
-    let copied_reply = props.copied == Some("last-reply");
-    let on_copy_reply = props.on_copy.clone();
+    // Both payloads are built from the shared snapshot when clicked, never while the drawer is merely open.
+    let transcript_session = session.clone();
+    let copy_transcript = CopyButton::new("omp-info-copy-transcript", "transcript")
+        .labels("Copy transcript", "Copied transcript")
+        .variant(ButtonVariant::Secondary)
+        .disabled(!transcript_has_markdown(session))
+        .selector("omp-info-copy-transcript")
+        .build(props.copied, props.on_copy.clone(), move || {
+            Some(format_transcript_markdown(&transcript_session))
+                .filter(|text| !text.trim().is_empty())
+        });
+    let reply_session = session.clone();
+    let copy_reply = CopyButton::new("omp-info-copy-last", "last-reply")
+        .labels("Copy last reply", "Copied reply")
+        .variant(ButtonVariant::Secondary)
+        .disabled(!has_assistant_reply(session))
+        .selector("omp-info-copy-last")
+        .build(props.copied, props.on_copy.clone(), move || {
+            last_assistant_reply(&reply_session)
+        });
 
     let on_compact = props.on_intent.clone();
     let on_fork = props.on_intent.clone();
@@ -782,596 +773,180 @@ pub(crate) fn render_session_info(props: SessionInfoProps<'_>, theme: &Theme) ->
     let rename_text = props.rename_value.trim().to_owned();
     let can_rename = !rename_text.is_empty();
 
-    div()
-        .debug_selector(|| "omp-info-panel".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(Theme::SPACE_2)
-        .w_full()
-        .px(Theme::SPACE_3)
-        .py(Theme::SPACE_2)
-        .border_b_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.glass(theme.raised, 0.54))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(Theme::SPACE_2)
-                .child(
-                    div()
-                        .text_size(Theme::TEXT_SM)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("Session info & actions"),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("omp-info-close", "")
-                        .icon(IconName::Close)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .tooltip("Close session info")
-                        .selector("omp-info-close")
-                        .on_click(move |_, _, cx| on_close(cx)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .children(session.session.id.as_ref().map(|id| {
-                    kv_row(
-                        "Session ID",
-                        id.clone().into(),
-                        Some("id"),
-                        Some(id.clone()),
-                        props.on_copy.clone(),
-                    )
-                }))
-                .children(session.session.file.as_ref().map(|file| {
-                    kv_row(
-                        "Session file",
-                        file.clone().into(),
-                        Some("file"),
-                        Some(file.clone()),
-                        props.on_copy.clone(),
-                    )
-                }))
-                .child(kv_row(
-                    "Model",
-                    model_text.into(),
-                    None,
-                    None,
-                    props.on_copy.clone(),
-                ))
-                .child(kv_row(
-                    "Usage",
-                    stats_text.into(),
-                    None,
-                    None,
-                    props.on_copy.clone(),
-                ))
-                .children(
-                    context_text.map(|ctx| {
-                        kv_row("Context", ctx.into(), None, None, props.on_copy.clone())
-                    }),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(Theme::SPACE_2)
-                .w_full()
-                .child(
-                    div()
-                        .w(px(84.0))
-                        .flex_none()
-                        .text_size(Theme::TEXT_XS)
-                        .text_color(theme.text_subtle)
-                        .child("Rename"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px(Theme::SPACE_2)
-                        .rounded(Theme::RADIUS_SM)
-                        .bg(theme.glass(theme.surface, 0.45))
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .child(props.rename_input),
-                )
-                .child(
-                    Button::new("omp-action-rename", "Save name")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .disabled(!can_rename)
-                        .selector("omp-action-rename")
-                        .on_click(move |_, _, cx| {
-                            if !rename_text.is_empty() {
-                                on_rename(
-                                    OmpIntent::RenameSession {
-                                        name: rename_text.clone(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(Theme::SPACE_1)
-                .pt(Theme::SPACE_1)
-                .border_t_1()
-                .border_color(theme.border_subtle)
-                .child(
-                    Button::new(
-                        "omp-info-copy-transcript",
-                        if copied_transcript {
-                            "Copied transcript"
-                        } else {
-                            "Copy transcript"
-                        },
-                    )
-                    .icon(if copied_transcript {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .variant(ButtonVariant::Secondary)
-                    .size(ButtonSize::Compact)
-                    .disabled(!has_transcript)
-                    .selector("omp-info-copy-transcript")
-                    .on_click(move |_, _, cx| {
-                        on_copy_transcript("transcript".to_owned(), transcript_text.clone(), cx);
-                    }),
-                )
-                .child(
-                    Button::new(
-                        "omp-info-copy-last",
-                        if copied_reply {
-                            "Copied reply"
-                        } else {
-                            "Copy last reply"
-                        },
-                    )
-                    .icon(if copied_reply {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .variant(ButtonVariant::Secondary)
-                    .size(ButtonSize::Compact)
-                    .disabled(!has_reply)
-                    .selector("omp-info-copy-last")
-                    .on_click(move |_, _, cx| {
-                        if let Some(reply) = &last_reply {
-                            on_copy_reply("last-reply".to_owned(), reply.clone(), cx);
-                        }
-                    }),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("omp-action-compact", "Compact")
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .tooltip("Compact conversation context to free window space")
-                        .selector("omp-action-compact")
-                        .on_click(move |_, _, cx| {
-                            on_compact(OmpIntent::Compact { instructions: None }, cx);
-                        }),
-                )
-                .child(
-                    Button::new("omp-action-fork", "Fork")
-                        .icon(IconName::Fork)
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .tooltip("Fork this session into a new branch")
-                        .selector("omp-action-fork")
-                        .on_click(move |_, _, cx| on_fork(OmpIntent::Fork, cx)),
-                )
-                .child(
-                    Button::new("omp-action-export", "Export HTML")
-                        .icon(IconName::ExternalLink)
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .disabled(session.session.file.is_none())
-                        .tooltip("Export persisted session to an HTML file")
-                        .selector("omp-action-export")
-                        .on_click(move |_, _, cx| on_export(OmpIntent::ExportHtml, cx)),
-                )
-                .child(
-                    Button::new("omp-action-new", "New session")
-                        .icon(IconName::Plus)
-                        .variant(ButtonVariant::Secondary)
-                        .size(ButtonSize::Compact)
-                        .tooltip("Start a fresh session in this pane")
-                        .selector("omp-action-new")
-                        .on_click(move |_, _, cx| on_new(OmpIntent::NewSession, cx)),
-                ),
-        )
-        .into_any_element()
-}
-
-/// Inputs for rendering the multi-session quick strip and full Sessions switcher drawer.
-pub(crate) struct SessionsDrawerProps<'a> {
-    pub sessions: &'a [SessionEntry],
-    pub filter_input: Entity<PromptInput>,
-    pub filter_text: &'a str,
-    pub on_intent: IntentCallback,
-    pub on_refresh: Option<SessionsRefresher>,
-    pub on_split: Option<SplitAgentHandler>,
-    pub on_close: VoidCallback,
-}
-
-/// Compact horizontal strip shown below the session bar whenever multiple sessions exist,
-/// letting the user see and switch sessions in one click.
-pub(crate) fn render_sessions_strip(
-    sessions: &[SessionEntry],
-    on_intent: IntentCallback,
-    on_split: Option<SplitAgentHandler>,
-    on_open_drawer: VoidCallback,
-    theme: &Theme,
-) -> AnyElement {
-    let hover = theme.hover;
-    let active_bg = theme.selection;
-    let on_new = on_intent.clone();
-    let max_pills = 8usize;
-    let extra = sessions.len().saturating_sub(max_pills);
-
-    let pills = div()
-        .id("omp-sessions-strip-scroll")
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(Theme::SPACE_1)
-        .overflow_x_scroll()
-        .children(sessions.iter().take(max_pills).enumerate().map(|(i, s)| {
-            let active = s.active;
-            let path = s.path.to_string();
-            let on_switch = on_intent.clone();
-            let sel = format!("omp-session-pill-{i}");
-            let count = (s.message_count > 0).then(|| format!("{}", s.message_count));
-            div()
-                .id(SharedString::from(format!("omp-session-pill-{i}")))
-                .debug_selector(move || sel)
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(5.0))
-                .max_w(px(180.0))
-                .h(px(22.0))
-                .px(Theme::SPACE_2)
-                .rounded(Theme::RADIUS_SM)
-                .border_1()
-                .border_color(if active {
-                    theme.accent.alpha(0.7)
-                } else {
-                    theme.border_subtle
-                })
-                .bg(if active {
-                    active_bg
-                } else {
-                    theme.glass(theme.raised, 0.32)
-                })
-                .cursor_pointer()
-                .hover(move |style| style.bg(if active { active_bg } else { hover }))
-                .on_click(move |_, _, cx| {
-                    if !active {
-                        on_switch(OmpIntent::SwitchSession { path: path.clone() }, cx);
-                    }
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(if active { theme.accent } else { theme.border }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(Theme::TEXT_XS)
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active { theme.text } else { theme.text_muted })
-                        .child(s.title.clone()),
-                )
-                .children(count.map(|c| {
-                    div()
-                        .flex_none()
-                        .font_family("Menlo")
-                        .text_size(px(10.0))
-                        .text_color(theme.text_subtle)
-                        .child(c)
-                }))
-        }))
-        .when(extra > 0, |row| {
-            let on_open = on_open_drawer.clone();
-            row.child(
-                Button::new("omp-sessions-more", format!("+{extra} more"))
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .selector("omp-sessions-more")
-                    .on_click(move |_, _, cx| on_open(cx)),
-            )
-        });
-
-    div()
-        .debug_selector(|| "omp-sessions-strip".to_owned())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(Theme::SPACE_1)
-        .w_full()
-        .h(px(28.0))
-        .px(Theme::SPACE_3)
-        .border_b_1()
-        .border_color(theme.border_subtle.alpha(0.5))
-        .bg(theme.glass(theme.surface, 0.0))
-        .child(pills)
-        .child(
-            Button::new("omp-strip-new", "New")
-                .icon(IconName::Plus)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Start a new session in this pane")
-                .selector("omp-strip-new")
-                .on_click(move |_, _, cx| on_new(OmpIntent::NewSession, cx)),
-        )
-        .children(on_split.map(|split| {
-            Button::new("omp-strip-split", "Split")
-                .icon(IconName::SplitH)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Open another agent session side-by-side")
-                .selector("omp-strip-split")
-                .on_click(move |_, window, cx| split(window, cx))
-        }))
-        .into_any_element()
-}
-
-/// Full searchable Sessions drawer: list all persisted sessions, switch in one click,
-/// fork, start a new session, or open a second agent session side-by-side.
-pub(crate) fn render_sessions_drawer(props: SessionsDrawerProps<'_>, theme: &Theme) -> AnyElement {
-    let query = props.filter_text.trim().to_lowercase();
-    let filtered: Vec<(usize, &SessionEntry)> = props
-        .sessions
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| {
-            query.is_empty()
-                || s.title.to_lowercase().contains(&query)
-                || s.id.to_lowercase().contains(&query)
-                || s.preview
-                    .as_deref()
-                    .is_some_and(|p| p.to_lowercase().contains(&query))
-        })
-        .collect();
-
-    let total = props.sessions.len();
-    let hover = theme.hover;
-    let selected_bg = theme.selection;
-    let on_new = props.on_intent.clone();
-    let on_fork = props.on_intent.clone();
-    let on_close = props.on_close.clone();
-
-    let header = div()
-        .flex()
-        .items_center()
-        .gap(Theme::SPACE_1)
-        .w_full()
-        .px(Theme::SPACE_3)
-        .py(px(6.0))
-        .border_b_1()
-        .border_color(theme.border_subtle)
-        .child(
-            div()
-                .text_size(Theme::TEXT_SM)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(format!("Sessions ({total})")),
-        )
-        .child(div().flex_1())
-        .child(
-            Button::new("omp-sessions-new", "New session")
-                .icon(IconName::Plus)
-                .variant(ButtonVariant::Secondary)
-                .size(ButtonSize::Compact)
-                .tooltip("Start a fresh session in this pane")
-                .selector("omp-sessions-new")
-                .on_click(move |_, _, cx| on_new(OmpIntent::NewSession, cx)),
-        )
-        .child(
-            Button::new("omp-sessions-fork", "Fork")
-                .icon(IconName::Fork)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Fork the active session into a new branch")
-                .selector("omp-sessions-fork")
-                .on_click(move |_, _, cx| on_fork(OmpIntent::Fork, cx)),
-        )
-        .children(props.on_split.map(|split| {
-            Button::new("omp-sessions-split", "Split pane")
-                .icon(IconName::SplitH)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Open a second independent agent session side-by-side")
-                .selector("omp-sessions-split")
-                .on_click(move |_, window, cx| split(window, cx))
-        }))
-        .children(props.on_refresh.map(|refresh| {
-            Button::new("omp-sessions-refresh", "")
-                .icon(IconName::Refresh)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Refresh sessions list")
-                .selector("omp-sessions-refresh")
-                .on_click(move |_, _, cx| refresh(cx))
-        }))
-        .child(
-            Button::new("omp-sessions-close", "")
-                .icon(IconName::Close)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Close sessions drawer")
-                .selector("omp-sessions-close")
-                .on_click(move |_, _, cx| on_close(cx)),
-        );
-
-    let filter_bar = (total > 4).then(|| {
+    slide_in(
         div()
-            .px(Theme::SPACE_3)
-            .py(Theme::SPACE_1)
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            .child(props.filter_input)
-    });
-
-    let rows: AnyElement = if filtered.is_empty() {
-        div()
-            .px(Theme::SPACE_3)
-            .py(Theme::SPACE_3)
-            .text_size(Theme::TEXT_XS)
-            .text_color(theme.text_muted)
-            .child(if total == 0 {
-                "No saved sessions yet — send a message to persist this session."
-            } else {
-                "No sessions match your filter."
-            })
-            .into_any_element()
-    } else {
-        div()
-            .id("omp-sessions-list")
+            .debug_selector(|| "omp-info-panel".to_owned())
             .flex()
             .flex_col()
+            .flex_none()
+            .gap(Theme::SPACE_2)
             .w_full()
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .py(Theme::SPACE_1)
-            .children(filtered.into_iter().map(|(i, s)| {
-                let active = s.active;
-                let path = s.path.to_string();
-                let on_switch = props.on_intent.clone();
-                let sel = format!("omp-session-row-{i}");
-                let msgs = if s.message_count == 1 {
-                    "1 msg".to_owned()
-                } else {
-                    format!("{} msgs", s.message_count)
-                };
+            .px(Theme::SPACE_3)
+            .py(Theme::SPACE_2)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.glass(theme.raised, 0.54))
+            .child(
                 div()
-                    .id(SharedString::from(format!("omp-session-row-{i}")))
-                    .debug_selector(move || sel)
                     .flex()
                     .items_center()
                     .gap(Theme::SPACE_2)
-                    .mx(Theme::SPACE_2)
-                    .px(Theme::SPACE_2)
-                    .py(px(5.0))
-                    .rounded(Theme::RADIUS_SM)
-                    .when(active, |row| row.bg(selected_bg))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(if active { selected_bg } else { hover }))
-                    .on_click(move |_, _, cx| {
-                        if !active {
-                            on_switch(OmpIntent::SwitchSession { path: path.clone() }, cx);
-                        }
-                    })
                     .child(
                         div()
+                            .text_size(Theme::TEXT_SM)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child("Session info & actions"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("omp-info-close", "")
+                            .icon(IconName::Close)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Compact)
+                            .tooltip("Close session info")
+                            .selector("omp-info-close")
+                            .on_click(move |_, _, cx| on_close(cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(session.session.id.as_ref().map(|id| {
+                        kv_row(
+                            "Session ID",
+                            id.clone().into(),
+                            Some("id"),
+                            Some(id.clone()),
+                            props.on_copy.clone(),
+                        )
+                    }))
+                    .children(session.session.file.as_ref().map(|file| {
+                        kv_row(
+                            "Session file",
+                            file.clone().into(),
+                            Some("file"),
+                            Some(file.clone()),
+                            props.on_copy.clone(),
+                        )
+                    }))
+                    .child(kv_row(
+                        "Model",
+                        model_text.into(),
+                        None,
+                        None,
+                        props.on_copy.clone(),
+                    ))
+                    .child(kv_row(
+                        "Usage",
+                        stats_text.into(),
+                        None,
+                        None,
+                        props.on_copy.clone(),
+                    ))
+                    .children(context_text.map(|ctx| {
+                        kv_row("Context", ctx.into(), None, None, props.on_copy.clone())
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(Theme::SPACE_2)
+                    .w_full()
+                    .child(
+                        div()
+                            .w(px(84.0))
                             .flex_none()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(if active { theme.accent } else { theme.border }),
+                            .text_size(Theme::TEXT_XS)
+                            .text_color(theme.text_subtle)
+                            .child("Rename"),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(Theme::TEXT_SM)
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(theme.text)
-                                            .child(s.title.clone()),
-                                    )
-                                    .when(active, |row| {
-                                        row.child(Badge::new("active").tone(Tone::Accent))
-                                    }),
-                            )
-                            .children(s.preview.as_ref().map(|p| {
-                                div()
-                                    .truncate()
-                                    .text_size(Theme::TEXT_XS)
-                                    .text_color(theme.text_muted)
-                                    .child(p.clone())
-                            })),
+                            .px(Theme::SPACE_2)
+                            .rounded(Theme::RADIUS_SM)
+                            .bg(theme.glass(theme.surface, 0.45))
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(props.rename_input),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .items_end()
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(Theme::TEXT_XS)
-                                    .text_color(theme.text_subtle)
-                                    .child(msgs),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_subtle)
-                                    .child(s.updated_label.clone()),
-                            ),
+                        Button::new("omp-action-rename", "Save name")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .disabled(!can_rename)
+                            .selector("omp-action-rename")
+                            .on_click(move |_, _, cx| {
+                                if !rename_text.is_empty() {
+                                    on_rename(
+                                        OmpIntent::RenameSession {
+                                            name: rename_text.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(Theme::SPACE_1)
+                    .pt(Theme::SPACE_1)
+                    .border_t_1()
+                    .border_color(theme.border_subtle)
+                    .child(copy_transcript)
+                    .child(copy_reply)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("omp-action-compact", "Compact")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .tooltip("Compact conversation context to free window space")
+                            .selector("omp-action-compact")
+                            .on_click(move |_, _, cx| {
+                                on_compact(OmpIntent::Compact { instructions: None }, cx);
+                            }),
                     )
-            }))
-            .into_any_element()
-    };
-
-    div()
-        .debug_selector(|| "omp-sessions-drawer".to_owned())
-        .flex()
-        .flex_col()
-        .flex_none()
-        .w_full()
-        .border_b_1()
-        .border_color(theme.border_subtle)
-        .bg(theme.glass(theme.raised, 0.54))
-        .child(header)
-        .children(filter_bar)
-        .child(rows)
-        .into_any_element()
+                    .child(
+                        Button::new("omp-action-fork", "Fork")
+                            .icon(IconName::Fork)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .tooltip("Fork this session into a new branch")
+                            .selector("omp-action-fork")
+                            .on_click(move |_, _, cx| on_fork(OmpIntent::Fork, cx)),
+                    )
+                    .child(
+                        Button::new("omp-action-export", "Export HTML")
+                            .icon(IconName::ExternalLink)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .disabled(session.session.file.is_none())
+                            .tooltip("Export persisted session to an HTML file")
+                            .selector("omp-action-export")
+                            .on_click(move |_, _, cx| on_export(OmpIntent::ExportHtml, cx)),
+                    )
+                    .child(
+                        Button::new("omp-action-new", "New session")
+                            .icon(IconName::Plus)
+                            .variant(ButtonVariant::Secondary)
+                            .size(ButtonSize::Compact)
+                            .tooltip("Start a fresh session in this pane")
+                            .selector("omp-action-new")
+                            .on_click(move |_, _, cx| on_new(OmpIntent::NewSession, cx)),
+                    ),
+            ),
+        "omp-info-panel-enter",
+        -14.0,
+    )
 }
 
 #[cfg(test)]

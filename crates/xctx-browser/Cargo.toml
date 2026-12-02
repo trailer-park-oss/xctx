@@ -2,10 +2,8 @@
 name = "xctx-browser"
 version.workspace = true
 edition.workspace = true
-description = "The browser plugin's page logic without a window: the agents' URL policy, the scripts run in the page, and the console and failed requests the page reports"
+description = "The browser pane's page rules without a window: which pages the user may open, and its errors"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 thiserror = "2"
 url = "2"

@@ -134,9 +134,7 @@ pub fn rate_label(rate: f64) -> String {
 pub fn todo_progress(model: &SessionModel) -> Option<(usize, usize)> {
     let tasks = model.todos.iter().flat_map(|p| &p.tasks);
     let total = tasks.clone().count();
-    let done = tasks
-        .filter(|t| matches!(t.status.as_str(), "completed" | "abandoned"))
-        .count();
+    let done = tasks.filter(|t| t.status.is_done()).count();
     (total > 0).then_some((done, total))
 }
 

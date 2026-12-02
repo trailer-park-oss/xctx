@@ -1,18 +1,19 @@
 //! Scrim + anchored/centered [`Overlay`] component with focus-trap hook, Escape/backdrop
-//! dismissal, and 140ms opacity + offset entrance motion.
+//! dismissal, and a spring entrance (overshooting for centred dialogs, critically damped for edge sheets).
 //!
-//! Input is never delayed during the entrance animation (Performance Rule 5): Escape, backdrop
+//! Input is never delayed during the entrance animation : Escape, backdrop
 //! clicks, and interactive children inside the overlay respond from frame 0.
 
 use std::rc::Rc;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ElementId, FocusHandle, KeyDownEvent, MouseButton,
-    Pixels, SharedString, Window, deferred, div, prelude::*, px,
+    AnimationExt, AnyElement, App, ElementId, FocusHandle, KeyDownEvent, MouseButton, Pixels,
+    SharedString, Window, deferred, div, prelude::*, px,
 };
 
 use crate::motion::{
-    MotionSettings, OVERLAY_DURATION, OVERLAY_OFFSET_PX, ease_out_cubic, offset_px, opacity_for,
+    OVERLAY_DURATION, OVERLAY_OFFSET_PX, SPRING_BOUNCY, enter_animation, lerp_unclamped,
+    opacity_for, spring_animation,
 };
 use crate::theme::Theme;
 
@@ -27,20 +28,14 @@ pub enum OverlayPlacement {
     Center,
     /// Centred horizontally near the top of the viewport (command palette).
     TopCenter,
-    /// Anchored flush to the right edge at full height (Inbox overlay, narrow Inspector).
-    Right,
-    /// Anchored flush to the bottom edge at full width (Parent Agent dock).
-    Bottom,
 }
 
 impl OverlayPlacement {
     /// Default initial pixel slide offset for this placement's entrance motion.
     pub fn entrance_offset_px(self) -> f32 {
         match self {
-            Self::Center => OVERLAY_OFFSET_PX,
-            Self::TopCenter => -OVERLAY_OFFSET_PX,
-            Self::Right => OVERLAY_OFFSET_PX * 1.5,
-            Self::Bottom => OVERLAY_OFFSET_PX * 1.5,
+            Self::Center => OVERLAY_OFFSET_PX * 1.5,
+            Self::TopCenter => -OVERLAY_OFFSET_PX * 1.5,
         }
     }
 }
@@ -48,13 +43,14 @@ impl OverlayPlacement {
 /// A modal or anchored overlay drawn above the ambient workspace with a translucent scrim.
 ///
 /// The overlay handles:
-/// - **Scrim backdrop** that dims underlying panes and optionally closes on click.
+/// - **Scrim backdrop** that dims underlying panes and closes on click.
 /// - **Focus tracking and trapping** via [`Overlay::focus_handle`] and [`Overlay::on_focus_trap`],
 ///   keeping `Tab` inside the overlay so focus never leaks behind the scrim.
-/// - **Escape dismissal** (when focus is within the overlay and [`Overlay::close_on_escape`] is
-///   enabled), stopping propagation so underlying views do not receive the key.
-/// - **140ms opacity + offset entrance** via [`OVERLAY_DURATION`] and [`ease_out_cubic`], snapped
-///   immediately when [`MotionSettings::is_reduced`] is true.
+/// - **Escape dismissal** when focus is within the overlay, stopping propagation so underlying views do not
+///   receive the key.
+/// - **Spring entrance**: the surface settles with a slight overshoot ([`SPRING_BOUNCY`]); the scrim fades
+///   over [`OVERLAY_DURATION`].
+///   Everything snaps immediately under reduced motion ([`crate::MotionSettings::is_reduced`]).
 #[derive(IntoElement)]
 pub struct Overlay {
     id: ElementId,
@@ -64,11 +60,6 @@ pub struct Overlay {
     key_context: Option<SharedString>,
     on_close: Option<CloseHandler>,
     on_focus_trap: Option<FocusTrapHandler>,
-    close_on_backdrop: bool,
-    close_on_escape: bool,
-    show_scrim: bool,
-    use_deferred: bool,
-    deferred_priority: usize,
     width: Option<Pixels>,
     max_width: Option<Pixels>,
     backdrop_selector: Option<String>,
@@ -86,11 +77,6 @@ impl Overlay {
             key_context: None,
             on_close: None,
             on_focus_trap: None,
-            close_on_backdrop: true,
-            close_on_escape: true,
-            show_scrim: true,
-            use_deferred: true,
-            deferred_priority: 10,
             width: None,
             max_width: None,
             backdrop_selector: None,
@@ -98,7 +84,7 @@ impl Overlay {
         }
     }
 
-    /// Position the overlay surface (centred, top-centred, right-anchored or bottom-anchored).
+    /// Position the overlay surface (centred or top-centred).
     pub fn placement(mut self, placement: OverlayPlacement) -> Self {
         self.placement = placement;
         self
@@ -131,37 +117,6 @@ impl Overlay {
         handler: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_focus_trap = Some(Rc::new(handler));
-        self
-    }
-
-    /// Whether clicking the scrim backdrop triggers [`Overlay::on_close`] (default `true`).
-    pub fn close_on_backdrop(mut self, enabled: bool) -> Self {
-        self.close_on_backdrop = enabled;
-        self
-    }
-
-    /// Whether pressing unmodified Escape triggers [`Overlay::on_close`] (default `true`).
-    pub fn close_on_escape(mut self, enabled: bool) -> Self {
-        self.close_on_escape = enabled;
-        self
-    }
-
-    /// Whether to draw the dimmed scrim behind the overlay surface (default `true`).
-    pub fn show_scrim(mut self, show: bool) -> Self {
-        self.show_scrim = show;
-        self
-    }
-
-    /// Whether to wrap the overlay in `gpui::deferred` so it always paints above sibling elements
-    /// (default `true`).
-    pub fn deferred(mut self, enabled: bool) -> Self {
-        self.use_deferred = enabled;
-        self
-    }
-
-    /// Set the `gpui::deferred` stacking priority (default `10`). Higher values paint on top.
-    pub fn priority(mut self, priority: usize) -> Self {
-        self.deferred_priority = priority;
         self
     }
 
@@ -207,7 +162,6 @@ impl Overlay {
 impl RenderOnce for Overlay {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let reduced = MotionSettings::is_reduced(cx);
         let placement = self.placement;
 
         let scrim_color = theme.scrim;
@@ -227,13 +181,7 @@ impl RenderOnce for Overlay {
             })
             .child(self.content);
 
-        surface = match placement {
-            OverlayPlacement::Center | OverlayPlacement::TopCenter => {
-                surface.rounded(Theme::RADIUS_LG)
-            }
-            OverlayPlacement::Right => surface.h_full().border_r_0().border_t_0().border_b_0(),
-            OverlayPlacement::Bottom => surface.w_full().border_l_0().border_r_0().border_b_0(),
-        };
+        surface = surface.rounded(Theme::RADIUS_LG);
 
         if let Some(width) = self.width {
             surface = surface.w(width);
@@ -246,26 +194,15 @@ impl RenderOnce for Overlay {
         }
 
         let initial_offset = placement.entrance_offset_px();
-        let animated_surface: AnyElement = if reduced {
-            surface.into_any_element()
-        } else {
-            surface
-                .with_animation(
-                    (self.id.clone(), "surface-motion"),
-                    Animation::new(OVERLAY_DURATION).with_easing(ease_out_cubic),
-                    move |el, delta| {
-                        let offset = offset_px(initial_offset, delta);
-                        let el = el.opacity(opacity_for(delta));
-                        match placement {
-                            OverlayPlacement::Center
-                            | OverlayPlacement::TopCenter
-                            | OverlayPlacement::Bottom => el.top(offset),
-                            OverlayPlacement::Right => el.left(offset),
-                        }
-                    },
-                )
-                .into_any_element()
-        };
+        let animated_surface = surface.with_animation(
+            (self.id.clone(), "surface-motion"),
+            spring_animation(SPRING_BOUNCY),
+            move |el, v| {
+                // `v` overshoots 1.0 for the bouncy spring; opacity stays clamped.
+                let el = el.opacity(opacity_for((v * 2.0).min(1.0)));
+                el.top(px(lerp_unclamped(initial_offset, 0.0, v)))
+            },
+        );
 
         let mut backdrop = div()
             .id((self.id.clone(), "backdrop"))
@@ -280,8 +217,6 @@ impl RenderOnce for Overlay {
                 .justify_center()
                 .pt(px(72.0))
                 .px(Theme::SPACE_4),
-            OverlayPlacement::Right => backdrop.items_stretch().justify_end(),
-            OverlayPlacement::Bottom => backdrop.items_end().justify_center(),
         };
 
         if let Some(selector) = self.backdrop_selector {
@@ -297,9 +232,7 @@ impl RenderOnce for Overlay {
             backdrop = backdrop.track_focus(handle);
         }
 
-        if self.close_on_backdrop
-            && let Some(on_close) = self.on_close.clone()
-        {
+        if let Some(on_close) = self.on_close.clone() {
             backdrop = backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 on_close(window, cx);
@@ -310,11 +243,10 @@ impl RenderOnce for Overlay {
             });
         }
 
-        let close_on_escape = self.close_on_escape;
         let on_close_key = self.on_close;
         let on_focus_trap = self.on_focus_trap;
         backdrop = backdrop.on_key_down(move |event, window, cx| {
-            if close_on_escape && Self::is_escape_key(event) {
+            if Self::is_escape_key(event) {
                 cx.stop_propagation();
                 if let Some(handler) = &on_close_key {
                     handler(window, cx);
@@ -334,30 +266,15 @@ impl RenderOnce for Overlay {
             }
         });
 
-        let scrim_layer = self.show_scrim.then(|| {
-            let scrim = div().absolute().inset_0().bg(scrim_color);
-            if reduced {
-                scrim.into_any_element()
-            } else {
-                scrim
-                    .with_animation(
-                        (self.id.clone(), "scrim-motion"),
-                        Animation::new(OVERLAY_DURATION).with_easing(ease_out_cubic),
-                        |el, delta| el.opacity(opacity_for(delta)),
-                    )
-                    .into_any_element()
-            }
-        });
+        let scrim_layer = div().absolute().inset_0().bg(scrim_color).with_animation(
+            (self.id.clone(), "scrim-motion"),
+            enter_animation(OVERLAY_DURATION),
+            |el, delta| el.opacity(delta),
+        );
 
-        let root = backdrop.children(scrim_layer).child(animated_surface);
-
-        if self.use_deferred {
-            deferred(root)
-                .with_priority(self.deferred_priority)
-                .into_any_element()
-        } else {
-            root.into_any_element()
-        }
+        let root = backdrop.child(scrim_layer).child(animated_surface);
+        // Deferred so it always paints above sibling elements.
+        deferred(root).with_priority(10).into_any_element()
     }
 }
 
@@ -405,7 +322,5 @@ mod tests {
     fn placement_offsets_have_expected_directions() {
         assert!(OverlayPlacement::Center.entrance_offset_px() > 0.0);
         assert!(OverlayPlacement::TopCenter.entrance_offset_px() < 0.0);
-        assert!(OverlayPlacement::Right.entrance_offset_px() > 0.0);
-        assert!(OverlayPlacement::Bottom.entrance_offset_px() > 0.0);
     }
 }

@@ -1,9 +1,11 @@
 # Working in this repo
 
-xctx is a native macOS agent multiplexer written in Rust with GPUI. The vision is in `design/README.md`, the multi-milestone
-plan is in `docs/roadmap.md`, Milestones 1 to 5 are complete (`docs/m1.md` to `docs/m5.md`), and Milestone 6
-is active (`docs/m6.md`, `docs/m6-theme.md`). Read these before changing anything. `docs/m2.md` ends with notes for
-working here: keeping tests away from the user's mise config, the Swift prototype, and taking screenshots of the window.
+xctx is a native macOS terminal multiplexer written in Rust with GPUI: tabs of split panes holding terminals, omp
+agents and web pages. Read `docs/architecture.md` (crates, tabs and panes, performance and motion rules) before
+changing anything; `docs/theme.md` has every colour and `docs/omp.md` the omp protocol notes.
+
+To screenshot the window for a visual check, find its id with `CGWindowListCopyWindowInfo` (the window named `xctx`),
+then run `screencapture -x -o -l <id> file.png`. Synthetic clicks need Accessibility permission and do not work here.
 
 ## Commands
 
@@ -24,9 +26,10 @@ Call `cargo` through mise (`mise exec -- cargo ...`); there is no other Rust too
 - A crate declares its own dependencies in its own `Cargo.toml`.
 - Only `crates/xctx` (the app) and crates whose name ends in `-view` or `-ui` may depend on GPUI. Logic that can be
   tested without a window goes in a crate that does not.
-- GPUI comes from the Zed repository, pinned to one release tag in `crates/xctx/Cargo.toml`. Every crate that uses
-  GPUI pins the same revision. Its API changes between releases, so read the source at the pinned revision (Cargo
-  checks it out under `~/.cargo/git/checkouts/`) instead of relying on memory or on docs for another version.
+- GPUI is the crates.io `gpui-pre` package, pinned to one exact version (`=0.3.14`) in `crates/xctx/Cargo.toml`. Every
+  crate that uses GPUI pins the same version. Its API changes between releases, so read the source at the pinned
+  version (under `~/.cargo/registry/src/*/gpui-pre-0.3.14/`) instead of relying on memory or on docs for another
+  version.
 
 ## Rules
 

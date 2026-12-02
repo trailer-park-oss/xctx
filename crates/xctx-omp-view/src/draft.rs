@@ -1,7 +1,5 @@
 //! What a composer draft means, without a window: its mode (omp's prefixes), the intent it sends, and the slash
-//! and `@file` completions it offers.
-
-use std::ops::Range;
+//! completions it offers.
 
 use xctx_omp::Image;
 use xctx_omp::model::SlashCommand;
@@ -210,33 +208,6 @@ pub fn slash_matches<'a>(commands: &'a [SlashCommand], query: &str) -> Vec<&'a S
     starts.chain(contains).take(MENU_LIMIT).collect()
 }
 
-/// The `@file` token the caret is in: its byte range (from the `@` to the caret) and the text after the `@`. The
-/// `@` must start the draft or follow whitespace, and nothing between it and the caret is whitespace.
-pub fn file_query(text: &str, cursor: usize) -> Option<(Range<usize>, &str)> {
-    let before = text.get(..cursor)?;
-    let at = before.rfind('@')?;
-    let token = &before[at + 1..];
-    if token.contains(char::is_whitespace) {
-        return None;
-    }
-    let starts_word = before[..at]
-        .chars()
-        .next_back()
-        .is_none_or(char::is_whitespace);
-    starts_word.then_some((at..cursor, token))
-}
-
-/// `text` with the token at `range` replaced by `@path ` (a trailing space ends the token).
-pub fn complete_file(text: &str, range: Range<usize>, path: &str) -> String {
-    let mut out = String::with_capacity(text.len() + path.len() + 2);
-    out.push_str(&text[..range.start]);
-    out.push('@');
-    out.push_str(path);
-    out.push(' ');
-    out.push_str(&text[range.end..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,19 +354,5 @@ mod tests {
             .collect();
         assert_eq!(names, ["compact", "context", "recompact"]);
         assert_eq!(slash_matches(&commands, "").len(), 4);
-    }
-
-    #[test]
-    fn the_file_token_is_the_at_word_under_the_caret() {
-        let text = "look at @src/ma";
-        let (range, query) = file_query(text, text.len()).expect("a token");
-        assert_eq!((range.clone(), query), (8..text.len(), "src/ma"));
-        assert_eq!(
-            complete_file(text, range, "src/main.rs"),
-            "look at @src/main.rs "
-        );
-        assert_eq!(file_query("mail me@host", 12), None);
-        assert_eq!(file_query("@a b", 4), None);
-        assert_eq!(file_query("@", 1).map(|(_, q)| q), Some(""));
     }
 }

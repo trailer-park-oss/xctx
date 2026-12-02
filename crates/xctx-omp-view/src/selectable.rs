@@ -17,7 +17,7 @@ use gpui::{
 };
 use xctx_ui::Theme;
 
-use crate::changes::CopyCallback;
+use crate::callbacks::CopyCallback;
 
 /// Callback invoked when the user clicks a markdown link (`url` may be an `http(s)://` URL or a local path).
 pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -26,7 +26,7 @@ pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 /// cross-block and cross-row drags highlight every intervening segment cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SegmentId {
-    /// Transcript row index (`usize::MAX` for non-transcript drawers such as Changes).
+    /// Transcript row index (`usize::MAX` for text outside the transcript, such as a drawer).
     pub row: usize,
     /// Sequential segment index within the row.
     pub block: usize,

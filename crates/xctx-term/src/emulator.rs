@@ -21,6 +21,7 @@ use alacritty_terminal::vte::ansi::{
 };
 
 use crate::config::TerminalConfig;
+use crate::size::TermSize;
 use crate::snapshot::{
     AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot,
     KittyKeyboardFlags, MouseEncoding, MouseReporting, Rgb, SelectionSpan, TerminalModes,
@@ -195,32 +196,20 @@ pub struct Emulator {
 impl Emulator {
     /// An empty emulator sized and configured from `config`.
     pub fn new(config: &TerminalConfig) -> Self {
-        let (cols, rows) = clamp_size(config.cols, config.rows);
+        let size = config.size;
         let sink = EventSink::default();
         let term_config = AlacrittyConfig {
             scrolling_history: config.scrollback_lines,
             kitty_keyboard: true,
             ..AlacrittyConfig::default()
         };
-        let term = Term::new(
-            term_config,
-            &GridSize {
-                cols: usize::from(cols),
-                rows: usize::from(rows),
-            },
-            sink.clone(),
-        );
+        let term = Term::new(term_config, &GridSize::from(size), sink.clone());
         Self {
             term,
             parser: Processor::new(),
             sink,
             title: None,
-            window: WindowSize {
-                num_cols: cols,
-                num_lines: rows,
-                cell_width: config.cell_width,
-                cell_height: config.cell_height,
-            },
+            window: window_size(size),
             default_foreground: config.default_foreground,
             default_background: config.default_background,
             generation: 0,
@@ -277,19 +266,10 @@ impl Emulator {
         std::mem::take(&mut self.events)
     }
 
-    /// Changes the grid size. Columns below 2 and rows below 1 are raised to those minimums.
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
-        let (cols, rows) = clamp_size(cols, rows);
-        self.window = WindowSize {
-            num_cols: cols,
-            num_lines: rows,
-            cell_width,
-            cell_height,
-        };
-        self.term.resize(GridSize {
-            cols: usize::from(cols),
-            rows: usize::from(rows),
-        });
+    /// Changes the grid size (and the cell size reported to programs that ask for it).
+    pub fn resize(&mut self, size: TermSize) {
+        self.window = window_size(size);
+        self.term.resize(GridSize::from(size));
         self.generation += 1;
     }
 
@@ -321,43 +301,33 @@ impl Emulator {
     /// Scrolls the viewport by `delta` lines: positive moves back into history, negative moves
     /// toward the live screen. Clamped to the available history.
     pub fn scroll_lines(&mut self, delta: i32) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Delta(delta));
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Delta(delta), 1);
     }
 
     /// Returns the viewport to the live screen.
     pub fn scroll_to_bottom(&mut self) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Bottom);
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Bottom, 1);
     }
 
     /// Scrolls the viewport to the top of the scrollback history.
     pub fn scroll_to_top(&mut self) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Top);
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Top, 1);
     }
 
     /// Scrolls the viewport by `pages` screens (positive moves up into history, negative down).
     pub fn scroll_page(&mut self, pages: i32) {
-        if pages == 0 {
-            return;
-        }
-        let before = self.display_offset();
         let scroll = if pages > 0 {
             Scroll::PageUp
         } else {
             Scroll::PageDown
         };
-        for _ in 0..pages.unsigned_abs() {
+        self.scroll(scroll, pages.unsigned_abs());
+    }
+
+    /// Applies `scroll` `times` times, bumping the generation if the viewport moved.
+    fn scroll(&mut self, scroll: Scroll, times: u32) {
+        let before = self.display_offset();
+        for _ in 0..times {
             self.term.scroll_display(scroll);
         }
         if self.display_offset() != before {
@@ -552,6 +522,15 @@ impl Emulator {
         }
     }
 
+    /// Whether a selection covers at least one cell, so [`Emulator::selected_text`] would
+    /// return `Some`. Cheaper than that: no text is built.
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.to_range(&self.term).is_some())
+    }
+
     /// The selected text, or `None` when nothing is selected. Soft-wrapped rows are joined,
     /// hard line ends become `\n`, and trailing spaces at each line end are removed.
     pub fn selected_text(&self) -> Option<String> {
@@ -678,8 +657,23 @@ impl From<Side> for AlacrittySide {
     }
 }
 
-fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
-    (cols.max(2), rows.max(1))
+impl From<TermSize> for GridSize {
+    fn from(size: TermSize) -> Self {
+        Self {
+            cols: usize::from(size.cols()),
+            rows: usize::from(size.rows()),
+        }
+    }
+}
+
+/// The window size alacritty_terminal reports to programs that ask for it.
+fn window_size(size: TermSize) -> WindowSize {
+    WindowSize {
+        num_cols: size.cols(),
+        num_lines: size.rows(),
+        cell_width: size.cell_width(),
+        cell_height: size.cell_height(),
+    }
 }
 
 /// The grid line shown at a viewport row.
@@ -1319,6 +1313,43 @@ mod tests {
     }
 
     #[test]
+    fn has_selection_matches_selected_text() {
+        let mut emulator = emulator(20, 2);
+        emulator.advance(b"hello world");
+        assert!(!emulator.has_selection());
+        // A click without a drag starts an empty selection.
+        emulator.start_selection(SelectionMode::Cell, ViewportPoint::new(0, 2), Side::Left);
+        assert!(!emulator.has_selection());
+        assert_eq!(emulator.selected_text(), None);
+        emulator.update_selection(ViewportPoint::new(0, 4), Side::Right);
+        assert!(emulator.has_selection());
+        assert!(emulator.selected_text().is_some());
+        emulator.clear_selection();
+        assert!(!emulator.has_selection());
+    }
+
+    #[test]
+    fn scrolling_bumps_generation_only_when_the_viewport_moves() {
+        let mut emulator = emulator(10, 2);
+        emulator.advance(b"a\r\nb\r\nc\r\nd\r\ne");
+        let generation = emulator.generation();
+        emulator.scroll_to_bottom();
+        emulator.scroll_page(0);
+        emulator.scroll_lines(-1);
+        assert_eq!(emulator.generation(), generation);
+        emulator.scroll_page(1);
+        assert!(emulator.display_offset() > 0);
+        assert!(emulator.generation() > generation);
+        let generation = emulator.generation();
+        emulator.scroll_to_top();
+        emulator.scroll_lines(1);
+        let at_top = emulator.generation();
+        assert!(at_top > generation);
+        emulator.scroll_to_top();
+        assert_eq!(emulator.generation(), at_top);
+    }
+
+    #[test]
     fn word_and_line_selection() {
         let mut emulator = emulator(30, 3);
         emulator.advance(b"cargo test --workspace\r\nsecond line");
@@ -1368,10 +1399,10 @@ mod tests {
     fn resize_changes_dimensions_and_generation() {
         let mut emulator = emulator(10, 2);
         let before = emulator.generation();
-        emulator.resize(40, 12, 9, 18);
+        emulator.resize(TermSize::new(40, 12, 9, 18));
         assert_eq!((emulator.cols(), emulator.rows()), (40, 12));
         assert!(emulator.generation() > before);
-        emulator.resize(0, 0, 9, 18);
+        emulator.resize(TermSize::new(0, 0, 9, 18));
         assert_eq!((emulator.cols(), emulator.rows()), (2, 1));
     }
 

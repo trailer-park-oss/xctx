@@ -3,3 +3,4 @@ xctx.app/
 xctx.dmg
 .DS_Store
 release.sh
+__pycache__/

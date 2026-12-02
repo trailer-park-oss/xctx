@@ -1,5 +1,5 @@
-//! Buttons, pills and badges with the theme's colours and hover states, shared by the bars and by the app's
-//! Home, draft and ship/discard views.
+//! Buttons, pills, badges and keycaps with the theme's colours and hover states, shared by the bars and by the
+//! app's Home, draft and ship/discard views.
 
 use std::rc::Rc;
 
@@ -29,7 +29,7 @@ pub enum ButtonVariant {
 
 /// The colours of a button in one state, from [`ButtonVariant::colors`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ButtonColors {
+pub(crate) struct ButtonColors {
     /// Resting fill.
     pub bg: Hsla,
     /// Fill under the mouse.
@@ -43,13 +43,13 @@ pub struct ButtonColors {
 impl ButtonVariant {
     /// The colours of this variant in `theme`. A `selected` button (a toggled pill, the current tab) shows the
     /// accent whatever its variant.
-    pub fn colors(self, theme: &Theme, selected: bool) -> ButtonColors {
+    pub(crate) fn colors(self, theme: &Theme, selected: bool) -> ButtonColors {
         if selected {
             return ButtonColors {
                 bg: theme.selection,
                 bg_hover: theme.accent.alpha(0.32),
                 fg: theme.text,
-                border: theme.accent.alpha(0.55),
+                border: theme.accent_edge(),
             };
         }
         match self {
@@ -92,8 +92,6 @@ pub enum ButtonSize {
     /// The bar and dialog button (24px high).
     #[default]
     Regular,
-    /// A call to action such as Launch (32px high).
-    Large,
 }
 
 impl ButtonSize {
@@ -102,7 +100,6 @@ impl ButtonSize {
         match self {
             Self::Compact => px(18.0),
             Self::Regular => px(24.0),
-            Self::Large => px(32.0),
         }
     }
 
@@ -111,7 +108,6 @@ impl ButtonSize {
         match self {
             Self::Compact => px(4.0),
             Self::Regular => Theme::SPACE_2,
-            Self::Large => Theme::SPACE_4,
         }
     }
 
@@ -120,7 +116,6 @@ impl ButtonSize {
         match self {
             Self::Compact => Theme::TEXT_XS,
             Self::Regular => Theme::TEXT_SM,
-            Self::Large => Theme::TEXT_MD,
         }
     }
 }
@@ -236,7 +231,6 @@ impl RenderOnce for Button {
         let icon_size = match self.size {
             ButtonSize::Compact => IconSize::Xs,
             ButtonSize::Regular => IconSize::Sm,
-            ButtonSize::Large => IconSize::Md,
         };
         let icon_only = self.icon.is_some() && self.label.is_empty();
         let mut button = div()
@@ -272,9 +266,13 @@ impl RenderOnce for Button {
             button = button.opacity(0.45);
         } else {
             let hover_bg = colors.bg_hover;
-            button = button
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg));
+            let glow = colors.border;
+            button = button.cursor_pointer().hover(move |style| {
+                // Hover lifts the fill and adds a faint glow in the variant's border colour.
+                style
+                    .bg(hover_bg)
+                    .shadow(vec![Theme::glow(glow.opacity(0.35), 0.8)])
+            });
             if let Some(handler) = self.on_click {
                 button = button.on_click(move |event, window, cx| {
                     cx.stop_propagation();
@@ -409,6 +407,77 @@ impl RenderOnce for Badge {
     }
 }
 
+/// How big a [`Keycap`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeycapSize {
+    /// 16px square at least: chords in the status line, the title bar and the Roster.
+    #[default]
+    Compact,
+    /// 18px square at least: the per-key caps beside the command palette's results.
+    Regular,
+}
+
+impl KeycapSize {
+    /// The keycap's height, which is also its smallest width.
+    pub fn height(self) -> Pixels {
+        match self {
+            Self::Compact => px(16.0),
+            Self::Regular => px(18.0),
+        }
+    }
+}
+
+/// A key or key chord such as `⌘K` drawn as a small keycap: [`Theme::TEXT_XS`] in `meta`, on `raised` with a
+/// `border` outline. It never wraps or shrinks.
+#[derive(IntoElement)]
+pub struct Keycap {
+    label: SharedString,
+    size: KeycapSize,
+}
+
+impl Keycap {
+    /// A [`KeycapSize::Compact`] keycap showing `label`.
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        Self {
+            label: label.into(),
+            size: KeycapSize::default(),
+        }
+    }
+
+    /// Set the keycap's size.
+    pub fn size(mut self, size: KeycapSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The keycap as a plain `Div` in `theme`'s colours, for a caller that holds a theme rather than reading the
+    /// global one, or that styles it further.
+    pub fn into_div(self, theme: &Theme) -> gpui::Div {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(self.size.height())
+            .min_w(self.size.height())
+            .px(Theme::SPACE_1)
+            .rounded(Theme::RADIUS_SM)
+            .bg(theme.raised)
+            .border_1()
+            .border_color(theme.border)
+            .text_size(Theme::TEXT_XS)
+            .text_color(theme.meta)
+            .whitespace_nowrap()
+            .child(self.label)
+    }
+}
+
+impl RenderOnce for Keycap {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.into_div(&Theme::of(cx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,8 +525,14 @@ mod tests {
     }
 
     #[test]
+    fn keycap_sizes_grow() {
+        assert!(KeycapSize::Compact.height() < KeycapSize::Regular.height());
+        assert_eq!(KeycapSize::default(), KeycapSize::Compact);
+    }
+
+    #[test]
     fn sizes_grow() {
-        let sizes = [ButtonSize::Compact, ButtonSize::Regular, ButtonSize::Large];
+        let sizes = [ButtonSize::Compact, ButtonSize::Regular];
         for pair in sizes.windows(2) {
             assert!(pair[0].height() < pair[1].height());
             assert!(pair[0].padding_x() < pair[1].padding_x());

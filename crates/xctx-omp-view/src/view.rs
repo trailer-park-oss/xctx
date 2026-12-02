@@ -1,6 +1,6 @@
-//! [`OmpView`]: the native omp pane. It draws a read-only [`SessionModel`] snapshot (session bar, Changes/Diff
-//! panel, HUD, transcript, subagent tray, side questions, todo drawer, banner, composer) and emits [`OmpIntent`]s;
-//! it never talks to omp itself.
+//! [`OmpView`]: the native omp pane. It draws a read-only [`SessionModel`] snapshot (session bar, HUD, transcript,
+//! subagent tray, side questions, todo drawer, session info, banner, composer) and emits [`OmpIntent`]s; it never
+//! talks to omp itself.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,18 +8,18 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Window, div, prelude::*,
-    px, relative,
+    Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, StyleRefinement, Window,
+    div, prelude::*, px, relative,
 };
-use xctx_omp::{Entry, Phase, SessionModel};
+use xctx_omp::{Entry, Phase, SessionModel, TodoStatus};
 use xctx_ui::{
     Badge, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, Pill, PromptEvent,
     PromptInput, Spinner, Theme, Tone, Tooltip,
 };
 
 use crate::banner::{self, Banner, Exit, banners_for};
-use crate::changes::{self, ChangesPanelProps, ChangesRefresher, CopyCallback, SessionChanges};
-use crate::composer::{Composer, ComposerOutput, FileCompleter, PaneEscape, mode_border};
+use crate::callbacks::CopyCallback;
+use crate::composer::{Composer, ComposerOutput, mode_border};
 use crate::draft::WhileRunning;
 use crate::gate::GateState;
 use crate::hud::{
@@ -27,13 +27,11 @@ use crate::hud::{
     todo_progress,
 };
 use crate::intent::OmpIntent;
-use crate::panels::{
-    self, IntentCallback, SessionEntry, SessionInfoProps, SessionsDrawerProps, SessionsRefresher,
-    SplitAgentHandler, SubagentTrayProps,
-};
+use crate::panels::{self, IntentCallback, SessionInfoProps, SubagentTrayProps};
 use crate::selectable::{LinkHandler, SelectContext, TextSelection};
 use crate::tool_card::OpenFileHandler;
-use crate::transcript::{Transcript, TranscriptOptions};
+use crate::transcript::{self, Transcript, TranscriptOptions};
+use crate::widgets::CopyButton;
 
 /// How long a Copy button shows its "Copied" confirmation before returning to "Copy".
 const COPY_FEEDBACK_MS: u64 = 1500;
@@ -47,22 +45,22 @@ enum HudMenu {
 /// The native omp pane.
 ///
 /// Create it with `cx.new(|cx| OmpView::new(session, cx))`, subscribe to its [`OmpIntent`]s (send each one's
-/// [`OmpIntent::command`] to the `OmpClient`) and to [`PaneEscape`] (Esc the pane did not use), and call
-/// [`OmpView::set_session`] with a fresh snapshot whenever the model changed. Tell it about the client with
-/// [`OmpView::client_exited`] and [`OmpView::malformed_frame`], push worktree git diffs via
-/// [`OmpView::set_changes`] (and [`OmpView::set_changes_refresher`]), and fill the model menu with
-/// [`OmpView::set_model_choices`] once the host has the answer to [`OmpIntent::ListModels`].
+/// [`OmpIntent::command`] to the `OmpClient`), and call [`OmpView::set_session`] with a fresh snapshot whenever
+/// the model changed. Tell it about the client with [`OmpView::client_exited`] and [`OmpView::malformed_frame`],
+/// and fill the model menu with [`OmpView::set_model_choices`] once the host has the answer to
+/// [`OmpIntent::ListModels`].
 pub struct OmpView {
     pub(crate) session: Arc<SessionModel>,
     /// The request omp waits on, while one is open (see [`crate::gate`]).
     pub(crate) gate: Option<GateState>,
-    transcript: Transcript,
+    /// Its own entity, drawn as a cached view: whatever changes what it shows notifies it.
+    transcript: Entity<Transcript>,
     composer: Entity<Composer>,
     spinner: Entity<Spinner>,
     clock: Entity<WorkingClock>,
     meter: TurnMeter,
-    /// The folder the pane runs in and its git branch, shown in the empty state.
-    location: Option<(SharedString, Option<SharedString>)>,
+    /// The folder the pane runs in, shown in the empty state.
+    location: Option<SharedString>,
     /// Full path of the pane's worktree root, used to shorten absolute paths on tool cards.
     worktree_root: Option<SharedString>,
     models: Option<Vec<ModelChoice>>,
@@ -71,17 +69,6 @@ pub struct OmpView {
     exit: Option<Exit>,
     malformed: Option<String>,
     dismissed: Option<Banner>,
-    /// Worktree git changes snapshot for the in-session Changes panel.
-    changes: SessionChanges,
-    changes_refresher: Option<ChangesRefresher>,
-    changes_open: bool,
-    selected_change: usize,
-    /// Persisted sessions available to view or switch to in this pane.
-    sessions: Vec<SessionEntry>,
-    sessions_refresher: Option<SessionsRefresher>,
-    split_agent: Option<SplitAgentHandler>,
-    sessions_open: bool,
-    session_filter: Entity<PromptInput>,
     /// Collapsible drawers inspired by Tern's native omp UI.
     info_open: bool,
     tray_open: bool,
@@ -114,11 +101,13 @@ const TODO_DOTS: usize = 12;
 
 /// The colour of a todo's dot: done (completed or abandoned) in the accent, the one in progress in warning, the
 /// rest in the border colour.
-fn todo_dot(status: &str, theme: &Theme) -> Hsla {
-    match status {
-        "completed" | "abandoned" => theme.accent,
-        "in_progress" => theme.warning,
-        _ => theme.border,
+fn todo_dot(status: &TodoStatus, theme: &Theme) -> Hsla {
+    if status.is_done() {
+        theme.accent
+    } else if status.is_active() {
+        theme.warning
+    } else {
+        theme.border
     }
 }
 
@@ -138,7 +127,7 @@ fn clip_title(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Intensity ramp colour for omp's thinking effort level (`docs/m6-theme.md`).
+/// Intensity ramp colour for omp's thinking effort level (`docs/theme.md`).
 fn effort_color(level: Option<&str>, theme: &Theme) -> Hsla {
     match level.unwrap_or("") {
         "off" | "none" | "minimal" => theme.text_subtle,
@@ -151,7 +140,6 @@ fn effort_color(level: Option<&str>, theme: &Theme) -> Hsla {
 }
 
 impl EventEmitter<OmpIntent> for OmpView {}
-impl EventEmitter<PaneEscape> for OmpView {}
 
 impl Focusable for OmpView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -168,24 +156,21 @@ impl OmpView {
                 Rc::new(move |output, cx| {
                     view.update(cx, |_, cx| match output {
                         ComposerOutput::Intent(intent) => cx.emit(intent),
-                        ComposerOutput::Escape(escape) => cx.emit(escape),
                     })
                     .ok();
                 }),
                 cx,
             )
         });
-        // The footer's Send depends on the draft text, which the composer's input holds.
-        let input = composer.read(cx).input().clone();
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-
+        // The footer's Send pills and the dock border read the composer's draft, and the model menu, subagent
+        // tray and session drawer read their inputs. Every one of those inputs is drawn inside this view, so its
+        // own notify already re-renders this view (GPUI re-renders a notified view's ancestors); no observer.
         let model_filter = cx.new(|cx| {
             PromptInput::new(cx)
                 .placeholder("Filter models…")
                 .borderless(true)
                 .compact(true)
         });
-        cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
 
         let steer_input = cx.new(|cx| {
             PromptInput::new(cx)
@@ -193,15 +178,6 @@ impl OmpView {
                 .borderless(true)
                 .compact(true)
         });
-        cx.observe(&steer_input, |_, _, cx| cx.notify()).detach();
-
-        let session_filter = cx.new(|cx| {
-            PromptInput::new(cx)
-                .placeholder("Filter sessions…")
-                .borderless(true)
-                .compact(true)
-        });
-        cx.observe(&session_filter, |_, _, cx| cx.notify()).detach();
 
         let search_input = cx.new(|cx| {
             PromptInput::new(cx)
@@ -219,6 +195,7 @@ impl OmpView {
                 PromptEvent::Submit(_) => this.step_search(true, cx),
                 PromptEvent::Cancel => {
                     this.search_open = false;
+                    this.update_search(false, cx);
                     this.search_matches.clear();
                     cx.notify();
                 }
@@ -232,7 +209,6 @@ impl OmpView {
                 .borderless(true)
                 .compact(true)
         });
-        cx.observe(&rename_input, |_, _, cx| cx.notify()).detach();
         cx.subscribe(
             &rename_input,
             |_this: &mut Self, _, event: &PromptEvent, cx| {
@@ -248,10 +224,14 @@ impl OmpView {
         )
         .detach();
 
+        let transcript = cx.new(|cx| {
+            cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+            Transcript::new()
+        });
         let mut this = OmpView {
             session: Arc::new(SessionModel::new()),
             gate: None,
-            transcript: Transcript::new(),
+            transcript,
             composer,
             spinner: cx.new(|_| Spinner::new().size(IconSize::Sm)),
             clock: cx.new(|_| WorkingClock::new()),
@@ -264,15 +244,6 @@ impl OmpView {
             exit: None,
             malformed: None,
             dismissed: None,
-            changes: SessionChanges::default(),
-            changes_refresher: None,
-            changes_open: false,
-            selected_change: 0,
-            sessions: Vec::new(),
-            sessions_refresher: None,
-            split_agent: None,
-            sessions_open: false,
-            session_filter,
             info_open: false,
             tray_open: false,
             selected_subagent: None,
@@ -292,8 +263,79 @@ impl OmpView {
             focus_handle: cx.focus_handle(),
         };
         cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+        this.init_transcript_options(cx);
         this.set_session(session, cx);
         this
+    }
+
+    /// Give the transcript its callbacks and selection. Host handlers are looked up when they fire, so ones set
+    /// later ([`OmpView::set_open_file_handler`], [`OmpView::set_link_handler`]) need no update here.
+    fn init_transcript_options(&mut self, cx: &mut Context<Self>) {
+        let on_copy = self.copy_callback(cx);
+        let view_open = cx.weak_entity();
+        let on_open_file: OpenFileHandler = Rc::new(move |path, window, cx| {
+            let handler = view_open
+                .upgrade()
+                .and_then(|view| view.read(cx).open_file.clone());
+            if let Some(handler) = handler {
+                handler(path, window, cx);
+            }
+        });
+        let view_link = cx.weak_entity();
+        let on_link: LinkHandler = Rc::new(move |url, window, cx| {
+            let handler = view_link
+                .upgrade()
+                .and_then(|view| view.read(cx).on_link.clone());
+            if let Some(handler) = handler {
+                handler(url, window, cx);
+            }
+        });
+        let view_edit = cx.weak_entity();
+        let on_edit_prompt = Rc::new(move |text: String, cx: &mut App| {
+            view_edit
+                .update(cx, |this, cx| {
+                    this.composer
+                        .update(cx, |composer, cx| composer.set_text(&text, cx));
+                    cx.notify();
+                })
+                .ok();
+        });
+        let select = SelectContext {
+            selection: self.selection.clone(),
+            view: self.transcript.entity_id(),
+            search_query: SharedString::default(),
+            on_copy: Some(on_copy.clone()),
+            on_link: Some(on_link),
+        };
+        self.update_transcript(cx, |t| {
+            *t.options_mut() = TranscriptOptions {
+                copied: None,
+                on_copy: Some(on_copy),
+                select: Some(select),
+                on_open_file: Some(on_open_file),
+                on_edit_prompt: Some(on_edit_prompt),
+                worktree_root: None,
+            };
+        });
+    }
+
+    /// Change the transcript and notify it, so its cached view draws again.
+    fn update_transcript<R>(
+        &self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Transcript) -> R,
+    ) -> R {
+        self.transcript.update(cx, |transcript, cx| {
+            let out = change(transcript);
+            cx.notify();
+            out
+        })
+    }
+
+    /// The selection changed from outside the transcript's own mouse handlers: redraw its highlight.
+    fn selection_changed(&self, cx: &mut Context<Self>) {
+        self.transcript.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     /// Show a new snapshot of the session.
@@ -319,7 +361,7 @@ impl OmpView {
         let running = session.is_running();
         self.spinner
             .update(cx, |spinner, cx| spinner.set_active(running, cx));
-        self.transcript.set_model(session.clone());
+        self.update_transcript(cx, |t| t.set_model(session.clone()));
         self.composer
             .update(cx, |composer, cx| composer.set_session(session.clone(), cx));
         self.gate = match session.next_gate().cloned() {
@@ -356,63 +398,7 @@ impl OmpView {
         cx.notify();
     }
 
-    /// Push a fresh snapshot of uncommitted worktree changes for the in-session Changes panel.
-    pub fn set_changes(&mut self, changes: SessionChanges, cx: &mut Context<Self>) {
-        let count = changes.files.len();
-        if count == 0 {
-            self.selected_change = 0;
-        } else {
-            self.selected_change = self.selected_change.min(count - 1);
-        }
-        self.changes = changes;
-        cx.notify();
-    }
-
-    /// Register the host callback used when the user clicks Refresh or opens the Changes panel.
-    pub fn set_changes_refresher(&mut self, refresher: ChangesRefresher) {
-        self.changes_refresher = Some(refresher);
-    }
-
-    /// Open or close the in-session Changes panel.
-    pub fn set_changes_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.changes_open = open;
-        if open && let Some(refresher) = &self.changes_refresher {
-            refresher(cx);
-        }
-        cx.notify();
-    }
-
-    /// The latest worktree git changes snapshot shown by the Changes panel.
-    pub fn changes(&self) -> &SessionChanges {
-        &self.changes
-    }
-
-    /// Update the list of persisted sessions shown by the session strip and switcher drawer.
-    pub fn set_sessions(&mut self, sessions: Vec<SessionEntry>, cx: &mut Context<Self>) {
-        self.sessions = sessions;
-        cx.notify();
-    }
-
-    /// Register the host callback used to re-scan persisted sessions on disk.
-    pub fn set_sessions_refresher(&mut self, refresher: SessionsRefresher) {
-        self.sessions_refresher = Some(refresher);
-    }
-
-    /// Register the host callback used to open another independent agent session side-by-side.
-    pub fn set_split_agent_handler(&mut self, handler: SplitAgentHandler) {
-        self.split_agent = Some(handler);
-    }
-
-    /// Open or close the Sessions switcher drawer.
-    pub fn set_sessions_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.sessions_open = open;
-        if open && let Some(refresher) = &self.sessions_refresher {
-            refresher(cx);
-        }
-        cx.notify();
-    }
-
-    /// Register the host callback invoked when the user clicks to open a file from a tool card or Changes panel.
+    /// Register the host callback invoked when the user clicks to open a file from a tool card.
     pub fn set_open_file_handler(&mut self, handler: OpenFileHandler) {
         self.open_file = Some(handler);
     }
@@ -446,6 +432,7 @@ impl OmpView {
             self.search_input.focus_handle(cx).focus(window, cx);
             self.update_search(true, cx);
         } else {
+            self.update_search(false, cx);
             self.search_matches.clear();
             self.search_index = 0;
             self.composer.focus_handle(cx).focus(window, cx);
@@ -454,15 +441,27 @@ impl OmpView {
     }
 
     fn update_search(&mut self, jump: bool, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().to_owned();
-        self.search_matches = self.transcript.search_rows(&query);
+        let query = if self.search_open {
+            self.search_input.read(cx).value().to_owned()
+        } else {
+            String::new()
+        };
+        let matches = self.update_transcript(cx, |t| {
+            if let Some(select) = &mut t.options_mut().select
+                && select.search_query.as_ref() != query
+            {
+                select.search_query = query.clone().into();
+            }
+            t.search_rows(&query)
+        });
+        self.search_matches = matches;
         if self.search_matches.is_empty() {
             self.search_index = 0;
         } else {
             self.search_index = self.search_index.min(self.search_matches.len() - 1);
             if jump {
-                self.transcript
-                    .scroll_to_row(self.search_matches[self.search_index]);
+                let row = self.search_matches[self.search_index];
+                self.update_transcript(cx, |t| t.scroll_to_row(row));
             }
         }
         cx.notify();
@@ -478,8 +477,8 @@ impl OmpView {
         } else {
             (self.search_index + len - 1) % len
         };
-        self.transcript
-            .scroll_to_row(self.search_matches[self.search_index]);
+        let row = self.search_matches[self.search_index];
+        self.update_transcript(cx, |t| t.scroll_to_row(row));
         cx.notify();
     }
 
@@ -510,7 +509,7 @@ impl OmpView {
             } else if self.selection.has_selection() {
                 self.selection.clear();
                 cx.stop_propagation();
-                cx.notify();
+                self.selection_changed(cx);
             } else if self.session.is_running() && self.focus_handle.is_focused(window) {
                 cx.emit(OmpIntent::Abort);
                 cx.stop_propagation();
@@ -521,23 +520,28 @@ impl OmpView {
     /// Write `text` to the system clipboard and flash "Copied" on the control identified by `key`.
     fn copy_text(&mut self, key: String, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied = Some(key);
+        self.set_copied(Some(key), cx);
         self.copied_gen = self.copied_gen.wrapping_add(1);
         let copy_gen = self.copied_gen;
-        cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(COPY_FEEDBACK_MS))
                 .await;
             this.update(cx, |this, cx| {
                 if this.copied_gen == copy_gen {
-                    this.copied = None;
-                    cx.notify();
+                    this.set_copied(None, cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Show `key`'s "Copied" feedback, or none, here and in the transcript.
+    fn set_copied(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.update_transcript(cx, |t| t.options_mut().copied.clone_from(&key));
+        self.copied = key;
+        cx.notify();
     }
 
     fn copy_callback(&self, cx: &Context<Self>) -> CopyCallback {
@@ -551,38 +555,22 @@ impl OmpView {
     fn intent_callback(&self, cx: &Context<Self>) -> IntentCallback {
         let view = cx.weak_entity();
         Rc::new(move |intent, cx| {
-            let closes_sessions = matches!(
-                intent,
-                OmpIntent::SwitchSession { .. } | OmpIntent::NewSession | OmpIntent::Fork
-            );
-            view.update(cx, |this, cx| {
-                if closes_sessions {
-                    this.sessions_open = false;
-                }
-                cx.emit(intent);
-            })
-            .ok();
+            view.update(cx, |_, cx| cx.emit(intent)).ok();
         })
     }
 
-    /// Show where the pane runs: the folder (its last component is shown) and the git branch checked out there.
-    pub fn set_location(&mut self, folder: &str, branch: Option<&str>, cx: &mut Context<Self>) {
+    /// Show where the pane runs: the folder (its last component is shown in the empty state; the full path shortens
+    /// absolute paths on tool cards).
+    pub fn set_location(&mut self, folder: &str, cx: &mut Context<Self>) {
         let trimmed = folder.trim().trim_end_matches('/');
         self.worktree_root = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
+        let root = self.worktree_root.clone();
+        self.update_transcript(cx, |t| t.options_mut().worktree_root = root);
         let name = std::path::Path::new(folder)
             .file_name()
             .map_or_else(|| folder.to_owned(), |n| n.to_string_lossy().into_owned());
-        self.location = Some((
-            name.into(),
-            branch.map(|b| SharedString::from(b.to_owned())),
-        ));
+        self.location = Some(name.into());
         cx.notify();
-    }
-
-    /// Answer `@file` completion with `completer` (RPC has none of its own).
-    pub fn set_file_completer(&mut self, completer: FileCompleter, cx: &mut Context<Self>) {
-        self.composer
-            .update(cx, |composer, _| composer.set_file_completer(completer));
     }
 
     /// Fill the model menu, from [`ModelChoice::from_picker`] on the `get_model_picker` response.
@@ -611,8 +599,8 @@ impl OmpView {
         &self.composer
     }
 
-    /// The transcript rows on screen, in order.
-    pub fn transcript(&self) -> &Transcript {
+    /// The transcript entity (its rows on screen, in order, and their state).
+    pub fn transcript(&self) -> &Entity<Transcript> {
         &self.transcript
     }
 
@@ -639,8 +627,8 @@ impl OmpView {
         cx.notify();
     }
 
-    /// Derive the best human-readable title for the active session: explicit session name, else active persisted
-    /// session title, else the first user message's opening line, else `"New session"`.
+    /// Derive the best human-readable title for the active session: explicit session name, else the first user
+    /// message's opening line, else `"New session"`.
     fn session_display_title(&self) -> SharedString {
         if let Some(name) = self
             .session
@@ -651,13 +639,6 @@ impl OmpView {
             .filter(|s| !s.is_empty())
         {
             return SharedString::from(clip_title(name, 96));
-        }
-        if let Some(active) = self
-            .sessions
-            .iter()
-            .find(|s| s.active && !s.title.trim().is_empty())
-        {
-            return SharedString::from(clip_title(active.title.trim(), 96));
         }
         for entry in &self.session.entries {
             if let Entry::User {
@@ -673,21 +654,12 @@ impl OmpView {
         "New session".into()
     }
 
-    /// Compact session top bar: real session title & switcher, worktree git diffstat, subagents/btw when present,
-    /// and a quiet utility icon cluster (search, split, expand tools, copy reply, session menu).
+    /// Compact session top bar: real session title, subagents/btw when present, and a quiet utility icon cluster
+    /// (search, expand tools, copy reply, session menu).
     fn render_session_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let session = &self.session;
         let title = self.session_display_title();
         let goal = session.goal.as_ref().and_then(panels::goal_summary);
-
-        let change_count = self.changes.files.len();
-        let (total_add, total_del) = self
-            .changes
-            .files
-            .iter()
-            .fold((0usize, 0usize), |(a, d), f| {
-                (a + f.additions, d + f.deletions)
-            });
 
         let subagent_count = session.subagents.len();
         let subagent_running = session
@@ -698,98 +670,9 @@ impl OmpView {
         let btw_count = session.btw.len();
 
         let has_tools = !session.tools.is_empty();
-        let all_open = self.transcript.all_tools_open();
+        let all_open = self.transcript.read(cx).all_tools_open();
 
-        let last_reply = self.transcript.last_reply();
-        let copied_last = self.copied.as_deref() == Some("last-reply");
-        let session_count = self.sessions.len();
-        let switcher_label: SharedString = if session_count > 1 {
-            format!("{title} ({session_count})").into()
-        } else {
-            title
-        };
-        let hover = theme.hover;
-        let changes_selected = self.changes_open;
-
-        let changes_chip = div()
-            .id("omp-changes-toggle")
-            .debug_selector(|| "omp-changes-toggle".to_owned())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(22.0))
-            .px(Theme::SPACE_2)
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if changes_selected {
-                theme.accent.alpha(0.55)
-            } else if change_count > 0 {
-                theme.border_subtle.alpha(0.75)
-            } else {
-                gpui::transparent_black()
-            })
-            .bg(if changes_selected {
-                theme.selection
-            } else if change_count > 0 {
-                theme.glass(theme.raised, 0.44)
-            } else {
-                gpui::transparent_black()
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .tooltip(|_, cx| Tooltip::view("View and copy worktree git changes", cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                let next = !this.changes_open;
-                this.set_changes_open(next, cx);
-            }))
-            .child(Icon::new(IconName::Git).size(IconSize::Xs).color(
-                if changes_selected || change_count > 0 {
-                    theme.text
-                } else {
-                    theme.text_muted
-                },
-            ))
-            .child(
-                div()
-                    .text_size(Theme::TEXT_XS)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if changes_selected || change_count > 0 {
-                        theme.text
-                    } else {
-                        theme.text_muted
-                    })
-                    .child(if change_count > 0 {
-                        format!("Changes {change_count}")
-                    } else {
-                        "Changes".to_owned()
-                    }),
-            )
-            .when(total_add > 0 || total_del > 0, |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .font_family("Menlo")
-                        .text_size(Theme::TEXT_XS)
-                        .when(total_add > 0, |r| {
-                            r.child(
-                                div()
-                                    .text_color(theme.success)
-                                    .child(format!("+{total_add}")),
-                            )
-                        })
-                        .when(total_del > 0, |r| {
-                            r.child(
-                                div()
-                                    .text_color(theme.danger)
-                                    .child(format!("−{total_del}")),
-                            )
-                        }),
-                )
-            });
-
+        let has_reply = transcript::has_assistant_reply(session);
         div()
             .debug_selector(|| "omp-session-bar".to_owned())
             .flex()
@@ -811,43 +694,14 @@ impl OmpView {
                     .gap(Theme::SPACE_1)
                     .child(
                         div()
-                            .id("omp-sessions-toggle")
-                            .debug_selector(|| "omp-sessions-toggle".to_owned())
-                            .flex()
+                            .debug_selector(|| "omp-session-title".to_owned())
                             .min_w_0()
-                            .items_center()
-                            .gap(px(5.0))
-                            .h(px(22.0))
+                            .truncate()
                             .px(Theme::SPACE_2)
-                            .rounded(px(6.0))
-                            .when(self.sessions_open, |d| d.bg(theme.selection))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .tooltip(|_, cx| {
-                                Tooltip::view("Switch, fork, start, or split agent sessions", cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.sessions_open;
-                                this.set_sessions_open(next, cx);
-                            }))
-                            .child(
-                                Icon::new(if self.sessions_open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size(IconSize::Xs)
-                                .color(theme.text_subtle),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(Theme::TEXT_SM)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(switcher_label),
-                            ),
+                            .text_size(Theme::TEXT_SM)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(title),
                     )
                     .child(
                         Button::new("omp-bar-new", "")
@@ -876,7 +730,6 @@ impl OmpView {
                             .map(|seg| Badge::new(seg.clone()).tone(Tone::Neutral)),
                     ),
             )
-            .child(changes_chip)
             .when(subagent_count > 0, |row| {
                 let label: SharedString = if subagent_running > 0 {
                     format!("Agents ({subagent_running}/{subagent_count})").into()
@@ -931,15 +784,6 @@ impl OmpView {
                         this.set_search_open(next, window, cx);
                     })),
             )
-            .children(self.split_agent.clone().map(|split| {
-                Button::new("omp-split-agent", "")
-                    .icon(IconName::SplitH)
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .tooltip("Open another agent session side-by-side")
-                    .selector("omp-split-agent")
-                    .on_click(move |_, window, cx| split(window, cx))
-            }))
             .when(has_tools, |row| {
                 row.child(
                     Button::new("omp-tools-toggle", "")
@@ -954,30 +798,28 @@ impl OmpView {
                         })
                         .selector("omp-tools-toggle")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if this.transcript.all_tools_open() {
-                                this.transcript.collapse_all_tools();
-                            } else {
-                                this.transcript.expand_all_tools();
-                            }
+                            this.update_transcript(cx, |t| {
+                                if t.all_tools_open() {
+                                    t.collapse_all_tools();
+                                } else {
+                                    t.expand_all_tools();
+                                }
+                            });
                             cx.notify();
                         })),
                 )
             })
-            .children(last_reply.map(|reply| {
-                Button::new("omp-copy-last", if copied_last { "Copied" } else { "" })
-                    .icon(if copied_last {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .tooltip("Copy the assistant's latest reply")
-                    .selector("omp-copy-last")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.copy_text("last-reply".to_owned(), reply.clone(), cx);
-                    }))
-            }))
+            .when(has_reply, |row| {
+                let session = self.session.clone();
+                row.child(
+                    CopyButton::new("omp-copy-last", "last-reply")
+                        .tooltip("Copy the assistant's latest reply")
+                        .selector("omp-copy-last")
+                        .build(self.copied.as_deref(), self.copy_callback(cx), move || {
+                            transcript::last_assistant_reply(&session)
+                        }),
+                )
+            })
             .child(
                 Button::new("omp-session-info", "")
                     .icon(IconName::More)
@@ -1091,7 +933,11 @@ impl OmpView {
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(self.spinner.clone())
+                .child(
+                    self.spinner
+                        .clone()
+                        .cached(StyleRefinement::default().size(IconSize::Sm.pixels())),
+                )
                 .child(
                     div()
                         .text_size(Theme::TEXT_XS)
@@ -1117,11 +963,11 @@ impl OmpView {
         let needs_you = (session.phase() == Phase::NeedsYou)
             .then(|| Badge::new("needs you").tone(Tone::Warning));
         let todos = todo_progress(session).map(|(done, total)| {
-            let statuses: Vec<&str> = session
+            let statuses: Vec<&TodoStatus> = session
                 .todos
                 .iter()
                 .flat_map(|phase| &phase.tasks)
-                .map(|task| task.status.as_str())
+                .map(|task| &task.status)
                 .collect();
             div()
                 .id("omp-todos-toggle")
@@ -1632,10 +1478,6 @@ impl OmpView {
                         readout("omp-hud-rate", rate_label(rate), theme.meta).font_family("Menlo"),
                     )
             }))
-            .children(xctx_ui::Dictation::control(
-                self.composer.read(cx).input(),
-                cx,
-            ))
             .child(div().pl(px(4.0)).child(self.render_send(theme, cx)))
     }
 
@@ -1822,7 +1664,7 @@ impl OmpView {
                         .child(what),
                 )
         };
-        let location_pill = self.location.as_ref().map(|(folder, branch)| {
+        let location_pill = self.location.as_ref().map(|folder| {
             div()
                 .flex()
                 .items_center()
@@ -1845,18 +1687,6 @@ impl OmpView {
                         .text_color(theme.text_muted)
                         .child(folder.clone()),
                 )
-                .children(branch.clone().map(|b| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .pl(px(4.0))
-                        .border_l_1()
-                        .border_color(theme.border_subtle)
-                        .font_family("Menlo")
-                        .text_color(theme.meta)
-                        .child(format!("⎇ {b}"))
-                }))
         });
         div()
             .debug_selector(|| "omp-empty".to_owned())
@@ -1924,129 +1754,24 @@ impl Render for OmpView {
         let theme = Theme::of(cx);
         let on_copy = self.copy_callback(cx);
         let on_intent = self.intent_callback(cx);
-        let search_query: SharedString = if self.search_open {
-            self.search_input.read(cx).value().to_owned().into()
-        } else {
-            SharedString::default()
-        };
-        let select_ctx = SelectContext {
-            selection: self.selection.clone(),
-            view: cx.entity_id(),
-            search_query,
-            on_copy: Some(on_copy.clone()),
-            on_link: self.on_link.clone(),
-        };
-        let view_edit = cx.weak_entity();
-        let on_edit_prompt = Rc::new(move |text: String, cx: &mut App| {
-            view_edit
-                .update(cx, |this, cx| {
-                    this.composer
-                        .update(cx, |composer, cx| composer.set_text(&text, cx));
-                    cx.notify();
-                })
-                .ok();
-        });
 
-        let body = if self.transcript.is_empty() {
+        let (transcript_empty, scrolled_to_end) = {
+            let transcript = self.transcript.read(cx);
+            (transcript.is_empty(), transcript.is_scrolled_to_end())
+        };
+        let body = if transcript_empty {
             self.render_empty(&theme).into_any_element()
         } else {
-            self.transcript.render_interactive(
-                cx.entity_id(),
-                TranscriptOptions {
-                    copied: self.copied.clone(),
-                    on_copy: Some(on_copy.clone()),
-                    select: Some(select_ctx.clone()),
-                    on_open_file: self.open_file.clone(),
-                    on_edit_prompt: Some(on_edit_prompt),
-                    worktree_root: self.worktree_root.clone(),
-                },
-            )
+            // Cached: re-rendering the pane (a spinner frame, a keystroke) reuses the rows until the transcript
+            // itself is notified. Its size comes from this slot, never from its rows.
+            self.transcript
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
         };
 
-        let show_jump = !self.transcript.is_empty() && !self.transcript.is_scrolled_to_end();
+        let show_jump = !transcript_empty && !scrolled_to_end;
         let has_selection = self.selection.has_selection();
-        let copied_sel = self.copied.as_deref() == Some("selection");
-
-        let changes_panel = self.changes_open.then(|| {
-            let view = cx.weak_entity();
-            let view_refresh = cx.weak_entity();
-            let view_close = cx.weak_entity();
-            changes::render_changes_panel(
-                ChangesPanelProps {
-                    changes: &self.changes,
-                    selected: self.selected_change,
-                    copied: self.copied.as_deref(),
-                    has_refresher: self.changes_refresher.is_some(),
-                    on_select: Rc::new(move |ix, cx| {
-                        view.update(cx, |this, cx| {
-                            this.selected_change = ix;
-                            cx.notify();
-                        })
-                        .ok();
-                    }),
-                    on_copy: on_copy.clone(),
-                    on_open_file: self.open_file.clone(),
-                    select: Some(select_ctx),
-                    on_refresh: Rc::new(move |cx| {
-                        view_refresh
-                            .update(cx, |this, cx| {
-                                if let Some(refresher) = &this.changes_refresher {
-                                    refresher(cx);
-                                }
-                            })
-                            .ok();
-                    }),
-                    on_close: Rc::new(move |cx| {
-                        view_close
-                            .update(cx, |this, cx| {
-                                this.changes_open = false;
-                                cx.notify();
-                            })
-                            .ok();
-                    }),
-                },
-                &theme,
-            )
-        });
-
-        let sessions_strip = (!self.sessions_open && self.sessions.len() > 1).then(|| {
-            let view_open = cx.weak_entity();
-            panels::render_sessions_strip(
-                &self.sessions,
-                on_intent.clone(),
-                self.split_agent.clone(),
-                Rc::new(move |cx| {
-                    view_open
-                        .update(cx, |this, cx| this.set_sessions_open(true, cx))
-                        .ok();
-                }),
-                &theme,
-            )
-        });
-
-        let sessions_drawer = self.sessions_open.then(|| {
-            let view_close = cx.weak_entity();
-            let filter_text = self.session_filter.read(cx).value().to_owned();
-            panels::render_sessions_drawer(
-                SessionsDrawerProps {
-                    sessions: &self.sessions,
-                    filter_input: self.session_filter.clone(),
-                    filter_text: &filter_text,
-                    on_intent: on_intent.clone(),
-                    on_refresh: self.sessions_refresher.clone(),
-                    on_split: self.split_agent.clone(),
-                    on_close: Rc::new(move |cx| {
-                        view_close
-                            .update(cx, |this, cx| {
-                                this.sessions_open = false;
-                                cx.notify();
-                            })
-                            .ok();
-                    }),
-                },
-                &theme,
-            )
-        });
 
         let info_panel = self.info_open.then(|| {
             let view_close = cx.weak_entity();
@@ -2054,8 +1779,6 @@ impl Render for OmpView {
             panels::render_session_info(
                 SessionInfoProps {
                     session: &self.session,
-                    transcript_text: self.transcript.format_markdown(),
-                    last_reply: self.transcript.last_reply(),
                     rename_input: self.rename_input.clone(),
                     rename_value: &rename_value,
                     copied: self.copied.as_deref(),
@@ -2109,7 +1832,7 @@ impl Render for OmpView {
         let btw_panel = (self.btw_open && !self.session.btw.is_empty()).then(|| {
             let view_close = cx.weak_entity();
             panels::render_btw_panel(
-                &self.session.btw,
+                &self.session,
                 self.copied.as_deref(),
                 on_copy.clone(),
                 Rc::new(move |cx| {
@@ -2127,9 +1850,9 @@ impl Render for OmpView {
         let todo_drawer = (self.todos_open && !self.session.todos.is_empty()).then(|| {
             let view_close = cx.weak_entity();
             panels::render_todo_drawer(
-                &self.session.todos,
+                &self.session,
                 self.copied.as_deref(),
-                on_copy,
+                on_copy.clone(),
                 Rc::new(move |cx| {
                     view_close
                         .update(cx, |this, cx| {
@@ -2217,10 +1940,7 @@ impl Render for OmpView {
             }))
             .child(self.render_session_bar(&theme, cx))
             .children(self.render_search_bar(&theme, cx))
-            .children(sessions_strip)
-            .children(sessions_drawer)
             .children(info_panel)
-            .children(changes_panel)
             .child(
                 div()
                     .debug_selector(|| "omp-transcript".to_owned())
@@ -2248,27 +1968,18 @@ impl Render for OmpView {
                                 .gap(Theme::SPACE_1)
                                 .when(has_selection, |row| {
                                     row.child(
-                                        Button::new(
-                                            "omp-copy-selection",
-                                            if copied_sel {
-                                                "Copied"
-                                            } else {
-                                                "Copy selection ⌘C"
-                                            },
-                                        )
-                                        .icon(if copied_sel {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .variant(ButtonVariant::Primary)
-                                        .size(ButtonSize::Compact)
-                                        .selector("omp-copy-selection")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.copy_selection(cx);
+                                        CopyButton::new("omp-copy-selection", "selection")
+                                            .labels("Copy selection ⌘C", "Copied")
+                                            .variant(ButtonVariant::Primary)
+                                            .selector("omp-copy-selection")
+                                            .build(self.copied.as_deref(), on_copy.clone(), {
+                                                let selection = self.selection.clone();
+                                                move || {
+                                                    selection
+                                                        .selected_text()
+                                                        .filter(|t| !t.is_empty())
+                                                }
                                             }),
-                                        ),
                                     )
                                     .child(
                                         Button::new("omp-clear-selection", "")
@@ -2279,7 +1990,7 @@ impl Render for OmpView {
                                             .selector("omp-clear-selection")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.selection.clear();
-                                                cx.notify();
+                                                this.selection_changed(cx);
                                             })),
                                     )
                                 })
@@ -2292,7 +2003,7 @@ impl Render for OmpView {
                                             .rounded_full()
                                             .selector("omp-scroll-bottom")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.transcript.scroll_to_end();
+                                                this.update_transcript(cx, |t| t.scroll_to_end());
                                                 cx.notify();
                                             })),
                                     )

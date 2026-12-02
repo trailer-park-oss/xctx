@@ -318,7 +318,7 @@ impl OmpView {
         let buttons =
             options.iter().enumerate().map(|(i, option)| {
                 let value = option.clone();
-                let deny = xctx_omp::Permission::is_deny(option);
+                let deny = xctx_omp::Approval::is_deny(option);
                 Button::new(
                     SharedString::from(format!("gate-option-{i}")),
                     option.clone(),

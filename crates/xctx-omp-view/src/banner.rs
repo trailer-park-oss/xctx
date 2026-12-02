@@ -38,6 +38,17 @@ impl BannerKind {
         }
     }
 
+    /// Animation key per kind, so a new kind of banner springs in but re-renders of one do not replay.
+    fn enter_id(self) -> &'static str {
+        match self {
+            BannerKind::Exited => "omp-banner-exited-enter",
+            BannerKind::Transport => "omp-banner-transport-enter",
+            BannerKind::TurnFailed => "omp-banner-turn-failed-enter",
+            BannerKind::Retrying => "omp-banner-retrying-enter",
+            BannerKind::Command => "omp-banner-command-enter",
+        }
+    }
+
     fn selector(self) -> &'static str {
         match self {
             BannerKind::Exited => "omp-banner-exited",
@@ -132,8 +143,10 @@ fn turn_banner(model: &SessionModel) -> Option<Banner> {
         .iter()
         .rposition(|e| matches!(e, Entry::User { .. }))
         .map_or(0, |i| i + 1);
-    model.entries[turn_start..]
+    model
+        .entries
         .iter()
+        .skip(turn_start)
         .rev()
         .find_map(|entry| match entry {
             Entry::Notice {
@@ -172,59 +185,63 @@ pub fn render(banner: &Banner, on_dismiss: Dismiss, theme: &Theme) -> AnyElement
     let tone = banner.kind.tone();
     let colors = theme.tone(tone);
     let kind = banner.kind.selector();
-    div()
-        .debug_selector(|| "omp-banner".to_owned())
-        .flex()
-        .items_start()
-        .gap(Theme::SPACE_2)
-        .mx(Theme::SPACE_3)
-        .p(Theme::SPACE_2)
-        .rounded(Theme::RADIUS_MD)
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.bg)
-        .child(
-            Icon::new(if tone == Tone::Danger {
-                IconName::Error
-            } else {
-                IconName::Warning
-            })
-            .size(IconSize::Sm)
-            .tone(tone),
-        )
-        .child(
-            div()
-                .debug_selector(move || kind.to_owned())
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .gap(Theme::SPACE_1)
-                .child(
-                    div()
-                        .text_size(Theme::TEXT_SM)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.fg)
-                        .child(banner.title.clone()),
-                )
-                .children(banner.detail.clone().map(|detail| {
-                    div()
-                        .font_family("Menlo")
-                        .text_size(Theme::TEXT_XS)
-                        .text_color(theme.text_muted)
-                        .child(detail)
-                })),
-        )
-        .child(
-            Button::new("omp-banner-dismiss", "")
-                .icon(IconName::Close)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Dismiss")
-                .selector("omp-banner-dismiss")
-                .on_click(on_dismiss),
-        )
-        .into_any_element()
+    let enter_id = banner.kind.enter_id();
+    crate::panels::slide_in(
+        div()
+            .debug_selector(|| "omp-banner".to_owned())
+            .flex()
+            .items_start()
+            .gap(Theme::SPACE_2)
+            .mx(Theme::SPACE_3)
+            .p(Theme::SPACE_2)
+            .rounded(Theme::RADIUS_MD)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                Icon::new(if tone == Tone::Danger {
+                    IconName::Error
+                } else {
+                    IconName::Warning
+                })
+                .size(IconSize::Sm)
+                .tone(tone),
+            )
+            .child(
+                div()
+                    .debug_selector(move || kind.to_owned())
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(Theme::SPACE_1)
+                    .child(
+                        div()
+                            .text_size(Theme::TEXT_SM)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child(banner.title.clone()),
+                    )
+                    .children(banner.detail.clone().map(|detail| {
+                        div()
+                            .font_family("Menlo")
+                            .text_size(Theme::TEXT_XS)
+                            .text_color(theme.text_muted)
+                            .child(detail)
+                    })),
+            )
+            .child(
+                Button::new("omp-banner-dismiss", "")
+                    .icon(IconName::Close)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .tooltip("Dismiss")
+                    .selector("omp-banner-dismiss")
+                    .on_click(on_dismiss),
+            ),
+        enter_id,
+        -10.0,
+    )
 }
 
 #[cfg(test)]

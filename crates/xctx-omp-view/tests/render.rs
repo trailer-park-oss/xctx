@@ -16,9 +16,7 @@ use xctx_omp::{
     AssistantEntry, Block, Entry, Frame, Queue, SessionModel, Subagent, ToolRun, ToolState,
 };
 use xctx_omp_view::transcript::RowKey;
-use xctx_omp_view::{
-    ChangeKind, ChangedFile, DraftMode, ModelChoice, OmpIntent, OmpView, PaneEscape, SessionChanges,
-};
+use xctx_omp_view::{DraftMode, ModelChoice, OmpIntent, OmpView};
 use xctx_ui::{MotionSettings, Theme};
 
 /// A 1×1 transparent PNG.
@@ -71,8 +69,7 @@ fn apply(model: &mut SessionModel, frame: Value) {
 struct Host {
     view: Entity<OmpView>,
     intents: Vec<OmpIntent>,
-    escapes: usize,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 1],
 }
 
 impl Render for Host {
@@ -91,14 +88,10 @@ fn host(cx: &mut TestAppContext, model: SessionModel) -> (Entity<Host>, &mut Vis
         let intents = cx.subscribe(&view, |host: &mut Host, _, intent: &OmpIntent, _| {
             host.intents.push(intent.clone());
         });
-        let escapes = cx.subscribe(&view, |host: &mut Host, _, _: &PaneEscape, _| {
-            host.escapes += 1;
-        });
         Host {
             view,
             intents: Vec::new(),
-            escapes: 0,
-            _subscriptions: [intents, escapes],
+            _subscriptions: [intents],
         }
     });
     let view = host.read_with(cx, |h, _| h.view.clone());
@@ -143,7 +136,7 @@ fn the_plain_fixture_draws_the_turn_with_a_collapsed_read_card(cx: &mut TestAppC
     let model = replay("plain");
     let (host, cx) = host(cx, model);
 
-    let rows = view(&host, cx).read_with(cx, |v, _| v.transcript().rows().to_vec());
+    let rows = view(&host, cx).read_with(cx, |v, cx| v.transcript().read(cx).rows().to_vec());
     assert!(matches!(rows.first(), Some(RowKey::User(_))), "{rows:?}");
     assert!(
         rows.iter().any(|r| matches!(r, RowKey::Block { .. })),
@@ -340,37 +333,10 @@ fn composer_modes_get_their_border_and_send_their_intent(cx: &mut TestAppContext
     );
 
     cx.simulate_keystrokes("escape");
-    assert_eq!(
-        host.read_with(cx, |h, _| h.escapes),
-        1,
-        "Esc on an empty idle composer goes to the shell"
+    assert!(
+        intents(&host, cx).is_empty(),
+        "Esc on an empty idle composer sends nothing"
     );
-}
-
-#[gpui::test]
-fn file_completion_comes_from_the_host_callback(cx: &mut TestAppContext) {
-    let (host, cx) = host(cx, replay("plain"));
-    let view = view(&host, cx);
-    view.update(cx, |v, cx| {
-        v.set_file_completer(
-            std::rc::Rc::new(|query: &str| {
-                ["src/main.rs", "src/lib.rs", "README.md"]
-                    .into_iter()
-                    .filter(|p| p.starts_with(query))
-                    .map(Into::into)
-                    .collect()
-            }),
-            cx,
-        )
-    });
-    cx.simulate_input("look at @src/");
-    assert!(shown(cx, "omp-file-menu"));
-    assert!(shown(cx, "omp-menu-row-1"));
-    assert!(!shown(cx, "omp-menu-row-2"), "README.md does not match");
-    cx.simulate_keystrokes("down enter");
-    assert_eq!(draft(&host, cx), "look at @src/lib.rs ");
-    assert!(!shown(cx, "omp-file-menu"));
-    assert!(intents(&host, cx).is_empty(), "accepting is not sending");
 }
 
 #[gpui::test]
@@ -633,63 +599,6 @@ fn copy_buttons_write_reply_tool_diff_code_block_and_transcript_to_clipboard(
 }
 
 #[gpui::test]
-fn changes_panel_lists_files_and_copies_single_or_all_diffs(cx: &mut TestAppContext) {
-    let (host, cx) = host(cx, SessionModel::new());
-    let view = view(&host, cx);
-    view.update(cx, |v, cx| {
-        v.set_changes(
-            SessionChanges {
-                branch: Some("feat/copy".into()),
-                files: vec![
-                    ChangedFile {
-                        path: "src/main.rs".into(),
-                        kind: ChangeKind::Modified,
-                        additions: 1,
-                        deletions: 1,
-                        diff: "diff --git a/src/main.rs b/src/main.rs\n-old\n+new\n".into(),
-                    },
-                    ChangedFile {
-                        path: "src/extra.rs".into(),
-                        kind: ChangeKind::Untracked,
-                        additions: 1,
-                        deletions: 0,
-                        diff: "+pub fn hi() {}\n".into(),
-                    },
-                ],
-                error: None,
-            },
-            cx,
-        );
-    });
-    cx.run_until_parked();
-
-    click(cx, "omp-changes-toggle");
-    assert!(shown(cx, "omp-changes-panel"));
-    assert!(shown(cx, "omp-changes-files"));
-    assert!(shown(cx, "omp-changes-diff"));
-
-    click(cx, "omp-changes-copy-path");
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|c| c.text()),
-        Some("src/main.rs".into())
-    );
-
-    click(cx, "omp-changes-copy-diff");
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|c| c.text()),
-        Some("diff --git a/src/main.rs b/src/main.rs\n-old\n+new\n".into())
-    );
-
-    click(cx, "omp-changes-copy-all");
-    let all = cx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .expect("combined patch");
-    assert!(all.contains("diff --git a/src/main.rs b/src/main.rs"));
-    assert!(all.contains("+pub fn hi() {}"));
-}
-
-#[gpui::test]
 fn subagent_tray_peeks_output_and_emits_cancel(cx: &mut TestAppContext) {
     let (host, cx) = host(cx, SessionModel::new());
     let mut model = SessionModel::new();
@@ -774,81 +683,6 @@ fn btw_panel_and_todo_drawer_render_and_copy(cx: &mut TestAppContext) {
         .expect("todos copied");
     assert!(md.contains("- [x] Add copy"));
     assert!(md.contains("- [-] Run ci"));
-}
-
-#[gpui::test]
-fn multiple_sessions_show_quick_strip_switcher_drawer_and_split_action(cx: &mut TestAppContext) {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use xctx_omp_view::SessionEntry;
-
-    let (host, cx) = host(cx, SessionModel::new());
-    let view = view(&host, cx);
-    let splits = Rc::new(Cell::new(0usize));
-    let splits_cb = splits.clone();
-
-    view.update(cx, |v, cx| {
-        v.set_split_agent_handler(Rc::new(move |_, _| {
-            splits_cb.set(splits_cb.get() + 1);
-        }));
-        v.set_sessions(
-            vec![
-                SessionEntry {
-                    id: "sess-2".into(),
-                    path: "/tmp/sess-2.jsonl".into(),
-                    title: "Fix retry bug".into(),
-                    preview: Some("Make checkout retries idempotent".into()),
-                    message_count: 14,
-                    updated_label: "2m ago".into(),
-                    active: true,
-                },
-                SessionEntry {
-                    id: "sess-1".into(),
-                    path: "/tmp/sess-1.jsonl".into(),
-                    title: "Initial design".into(),
-                    preview: Some("Explore payment architecture".into()),
-                    message_count: 8,
-                    updated_label: "2h ago".into(),
-                    active: false,
-                },
-            ],
-            cx,
-        );
-    });
-    cx.run_until_parked();
-
-    // Multiple sessions immediately show the quick session strip with clickable pills.
-    assert!(shown(cx, "omp-sessions-strip"));
-    assert!(shown(cx, "omp-session-pill-0"));
-    assert!(shown(cx, "omp-session-pill-1"));
-
-    // Clicking an inactive session pill switches directly to that session file.
-    click(cx, "omp-session-pill-1");
-    assert_eq!(
-        intents(&host, cx),
-        [OmpIntent::SwitchSession {
-            path: "/tmp/sess-1.jsonl".into()
-        }]
-    );
-
-    // Clicking the Sessions toggle opens the full drawer with rows, New, Fork, and Split pane.
-    click(cx, "omp-sessions-toggle");
-    assert!(shown(cx, "omp-sessions-drawer"));
-    assert!(!shown(cx, "omp-sessions-strip"));
-    assert!(shown(cx, "omp-session-row-0"));
-    assert!(shown(cx, "omp-session-row-1"));
-
-    click(cx, "omp-sessions-split");
-    assert_eq!(splits.get(), 1);
-
-    click(cx, "omp-session-row-1");
-    assert!(!shown(cx, "omp-sessions-drawer"));
-    assert_eq!(
-        intents(&host, cx),
-        [OmpIntent::SwitchSession {
-            path: "/tmp/sess-1.jsonl".into()
-        }]
-    );
 }
 
 #[gpui::test]
@@ -1015,24 +849,10 @@ fn session_controls_open_file_export_and_new_session_work(cx: &mut TestAppContex
 
     let opened: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let opened_cb = opened.clone();
-    view.update(cx, |v, cx| {
+    view.update(cx, |v, _| {
         v.set_open_file_handler(Rc::new(move |path, _, _| {
             opened_cb.borrow_mut().push(path.to_owned());
         }));
-        v.set_changes(
-            SessionChanges {
-                branch: Some("main".into()),
-                files: vec![ChangedFile {
-                    path: "src/lib.rs".into(),
-                    kind: ChangeKind::Modified,
-                    additions: 2,
-                    deletions: 1,
-                    diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
-                }],
-                error: None,
-            },
-            cx,
-        );
     });
     cx.run_until_parked();
 
@@ -1043,12 +863,6 @@ fn session_controls_open_file_export_and_new_session_work(cx: &mut TestAppContex
     // Tool card Open button fires the host open_file callback.
     click(cx, "omp-open-tool-read-1");
     assert_eq!(opened.borrow().as_slice(), ["src/main.rs"]);
-
-    // Changes panel Open button also fires the host open_file callback.
-    click(cx, "omp-changes-toggle");
-    assert!(shown(cx, "omp-changes-panel"));
-    click(cx, "omp-changes-open-file");
-    assert_eq!(opened.borrow().as_slice(), ["src/main.rs", "src/lib.rs"]);
 
     // Session info drawer Export HTML emits OmpIntent::ExportHtml.
     click(cx, "omp-session-info");
@@ -1063,7 +877,7 @@ fn translucent_theme_toggles_cleanly_on_a_live_omp_view(cx: &mut TestAppContext)
     let (host, cx) = host(cx, model);
     let view = view(&host, cx);
     view.update(cx, |v, cx| {
-        v.set_location("/Users/dev/worktrees/demo", Some("feat/glass"), cx);
+        v.set_location("/Users/dev/worktrees/demo", cx);
     });
     cx.run_until_parked();
 

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 
 use crate::config::TerminalConfig;
 use crate::error::TermError;
+use crate::size::TermSize;
 
 /// The controlling side of a PTY with a program running on the other side.
 pub(crate) struct SpawnedPty {
@@ -22,12 +23,12 @@ pub(crate) struct SpawnedPty {
     pub slave: OwnedFd,
 }
 
-fn winsize(cols: u16, rows: u16, cell_width: u16, cell_height: u16) -> libc::winsize {
+fn winsize(size: TermSize) -> libc::winsize {
     libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: cols.saturating_mul(cell_width),
-        ws_ypixel: rows.saturating_mul(cell_height),
+        ws_row: size.rows(),
+        ws_col: size.cols(),
+        ws_xpixel: size.cols().saturating_mul(size.cell_width()),
+        ws_ypixel: size.rows().saturating_mul(size.cell_height()),
     }
 }
 
@@ -76,17 +77,12 @@ fn open_ptmx() -> io::Result<OwnedFd> {
     }
 }
 
-/// Opens a PTY pair sized to `cols` x `rows`, returning (master, slave).
+/// Opens a PTY pair of `size`, returning (master, slave).
 ///
 /// Both ends are opened with `O_CLOEXEC`, so a program started concurrently on another thread
 /// never inherits them, and the slave is found with `TIOCPTYGNAME` rather than the
 /// thread-unsafe `ptsname(3)` that `openpty(3)` uses.
-fn open_pty(
-    cols: u16,
-    rows: u16,
-    cell_width: u16,
-    cell_height: u16,
-) -> Result<(OwnedFd, OwnedFd), TermError> {
+fn open_pty(size: TermSize) -> Result<(OwnedFd, OwnedFd), TermError> {
     let master = open_ptmx().map_err(TermError::OpenPty)?;
     // SAFETY: grantpt and unlockpt take a descriptor we own.
     if unsafe { libc::grantpt(master.as_raw_fd()) } == -1 {
@@ -108,7 +104,7 @@ fn open_pty(
     let slave_path = unsafe { CStr::from_ptr(name.as_ptr()) };
     let slave = open_cloexec(slave_path).map_err(TermError::OpenPty)?;
 
-    let size = winsize(cols, rows, cell_width, cell_height);
+    let size = winsize(size);
     // SAFETY: TIOCSWINSZ reads a winsize struct that lives for the duration of the call.
     if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) } == -1 {
         return Err(TermError::ConfigurePty(io::Error::last_os_error()));
@@ -129,9 +125,7 @@ fn open_pty(
 
 /// Starts `config.program` on a new PTY.
 pub(crate) fn spawn(config: &TerminalConfig) -> Result<SpawnedPty, TermError> {
-    let cols = config.cols.max(2);
-    let rows = config.rows.max(1);
-    let (master, slave) = open_pty(cols, rows, config.cell_width, config.cell_height)?;
+    let (master, slave) = open_pty(config.size)?;
 
     let stdio = |slave: &OwnedFd| -> Result<Stdio, TermError> {
         Ok(Stdio::from(
@@ -192,14 +186,8 @@ pub(crate) fn spawn(config: &TerminalConfig) -> Result<SpawnedPty, TermError> {
 }
 
 /// Tells the kernel (and through SIGWINCH, the program) the new window size.
-pub(crate) fn set_window_size(
-    master: &File,
-    cols: u16,
-    rows: u16,
-    cell_width: u16,
-    cell_height: u16,
-) -> io::Result<()> {
-    let size = winsize(cols, rows, cell_width, cell_height);
+pub(crate) fn set_window_size(master: &File, size: TermSize) -> io::Result<()> {
+    let size = winsize(size);
     // SAFETY: TIOCSWINSZ reads a winsize struct that lives for the duration of the call.
     let result = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) };
     if result == -1 {
@@ -244,6 +232,30 @@ pub(crate) fn signal_process_group(group: libc::pid_t, signal: libc::c_int) {
 pub(crate) fn process_group_exists(group: libc::pid_t) -> bool {
     // SAFETY: signal 0 only checks that the group exists and may be signalled.
     group > 0 && unsafe { libc::kill(-group, 0) } == 0
+}
+
+/// The name of process `pid` (its executable's name, as `ps -c` shows it), on macOS.
+#[cfg(target_os = "macos")]
+pub(crate) fn process_name(pid: libc::pid_t) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut buffer = [0u8; 256];
+    // SAFETY: `proc_name` writes at most `buffer.len()` bytes into the buffer it is given.
+    let written = unsafe {
+        libc::proc_name(
+            pid,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            buffer.len() as u32,
+        )
+    };
+    let len = usize::try_from(written).ok().filter(|&n| n > 0)?;
+    Some(String::from_utf8_lossy(&buffer[..len.min(buffer.len())]).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn process_name(_pid: libc::pid_t) -> Option<String> {
+    None
 }
 
 /// The live working directory of the foreground process (or `fallback_pid`), on macOS.

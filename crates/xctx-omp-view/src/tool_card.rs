@@ -1,112 +1,148 @@
 //! Tool calls as cards: one line per call while collapsed (the kind, what it touched, how it ended), the call's
-//! output, diff or content when expanded.
+//! output, diff or content when expanded. What each kind looks like is in one table ([`ToolKind`]'s
+//! `kind_info`); what a call's arguments say is read once into a [`ToolInput`].
 
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, App, ClickEvent, FontWeight, SharedString, Window, div, prelude::*, px};
 use serde_json::Value;
-use xctx_omp::{ToolRun, ToolState};
+pub use xctx_omp::ToolKind;
+use xctx_omp::{ToolInput, ToolRun, ToolState};
+use xctx_ui::motion::{
+    AnimationExt as _, SPRING_BOUNCY, SPRING_SMOOTH, SpringAnimation, ambient_animation,
+    pulse_between,
+};
 use xctx_ui::{
     Badge, Button, ButtonSize, ButtonVariant, Icon, IconName, IconSize, Theme, Tone, Tooltip,
 };
 
-use crate::changes::CopyCallback;
-use crate::markdown::{code_block_selectable, code_block_selectable_lang};
+use crate::callbacks::CopyCallback;
+use crate::markdown::{CodeBlock, HighlightCache, code_block};
 use crate::selectable::{SegmentId, SelectContext, selectable_plain};
+use crate::widgets::{CopyButton, card_colors, hover_actions, open_file_button, plural};
 
 /// Callback invoked when the user clicks to open a file referenced by a tool card or change entry.
 pub type OpenFileHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
-/// The kinds of tool card, each with its own summary and body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ToolKind {
-    /// `bash`: a shell command and its output.
-    Bash,
-    /// `read`: a file read.
-    Read,
-    /// `edit`: a change shown as a diff.
-    Edit,
-    /// `write`: a file written whole.
-    Write,
-    /// `find`, `grep`, `glob`, `search`, `ast_grep`, `lsp`: a search and its hits.
-    Search,
-    /// `eval`, `python`: code run in a kernel.
-    Eval,
-    /// `task`: subagents started.
-    Task,
-    /// `todo`, `todo_write`: the todo list changed.
-    Todo,
-    /// `web_search`, `fetch`, `browser`: the web.
-    Web,
-    /// Anything else, shown by name with its arguments.
-    Other,
+/// Which theme colour a kind's icon takes while the call has not failed.
+#[derive(Debug, Clone, Copy)]
+enum IconRole {
+    Accent,
+    Meta,
+    Muted,
 }
 
-impl ToolKind {
-    /// The kind of tool `name`.
-    pub fn of(name: &str) -> ToolKind {
-        match name {
-            "bash" | "shell" | "exec" => ToolKind::Bash,
-            "read" => ToolKind::Read,
-            "edit" | "ast_edit" | "multiedit" => ToolKind::Edit,
-            "write" => ToolKind::Write,
-            "find" | "grep" | "glob" | "search" | "ast_grep" | "lsp" => ToolKind::Search,
-            "eval" | "python" => ToolKind::Eval,
-            "task" => ToolKind::Task,
-            "todo" | "todo_write" => ToolKind::Todo,
-            "web_search" | "fetch" | "web_fetch" | "browser" => ToolKind::Web,
-            _ => ToolKind::Other,
-        }
-    }
+/// How a kind's card is titled.
+#[derive(Debug, Clone, Copy)]
+enum TitleRule {
+    /// Always this.
+    Fixed(&'static str),
+    /// The tool's name, capitalised (`Grep`).
+    Capitalised,
+    /// The tool's name with `_` as spaces, capitalised (`Web search`).
+    Words,
+    /// The tool's name as it is, `Tool` when it has none.
+    Name,
+}
 
-    /// The stable name used in the card's test selector (`omp-tool-<slug>`).
-    pub fn slug(self) -> &'static str {
-        match self {
-            ToolKind::Bash => "bash",
-            ToolKind::Read => "read",
-            ToolKind::Edit => "edit",
-            ToolKind::Write => "write",
-            ToolKind::Search => "search",
-            ToolKind::Eval => "eval",
-            ToolKind::Task => "task",
-            ToolKind::Todo => "todo",
-            ToolKind::Web => "web",
-            ToolKind::Other => "other",
-        }
-    }
+/// How a kind of tool call looks.
+#[derive(Debug, Clone, Copy)]
+struct KindInfo {
+    /// The stable name in the card's test selector (`omp-tool-<slug>`).
+    slug: &'static str,
+    icon: IconName,
+    color: IconRole,
+    title: TitleRule,
+}
 
-    fn icon(self) -> IconName {
-        match self {
-            ToolKind::Bash => IconName::Terminal,
-            ToolKind::Read | ToolKind::Write => IconName::FileText,
-            ToolKind::Edit => IconName::PenTool,
-            ToolKind::Search => IconName::Search,
-            ToolKind::Eval => IconName::Command,
-            ToolKind::Task => IconName::Orchestrator,
-            ToolKind::Todo => IconName::Check,
-            ToolKind::Web => IconName::Globe,
-            ToolKind::Other => IconName::Plugin,
-        }
+/// The one table of what each kind looks like.
+fn kind_info(kind: ToolKind) -> KindInfo {
+    let (slug, icon, color, title) = match kind {
+        ToolKind::Bash => (
+            "bash",
+            IconName::Terminal,
+            IconRole::Meta,
+            TitleRule::Fixed("Bash"),
+        ),
+        ToolKind::Read => (
+            "read",
+            IconName::FileText,
+            IconRole::Muted,
+            TitleRule::Fixed("Read"),
+        ),
+        ToolKind::Edit => (
+            "edit",
+            IconName::PenTool,
+            IconRole::Accent,
+            TitleRule::Fixed("Edit"),
+        ),
+        ToolKind::Write => (
+            "write",
+            IconName::FileText,
+            IconRole::Accent,
+            TitleRule::Fixed("Write"),
+        ),
+        ToolKind::Search => (
+            "search",
+            IconName::Search,
+            IconRole::Muted,
+            TitleRule::Capitalised,
+        ),
+        ToolKind::Eval => (
+            "eval",
+            IconName::Command,
+            IconRole::Meta,
+            TitleRule::Fixed("Python"),
+        ),
+        ToolKind::Task => (
+            "task",
+            IconName::Orchestrator,
+            IconRole::Accent,
+            TitleRule::Fixed("Task"),
+        ),
+        ToolKind::Todo => (
+            "todo",
+            IconName::Check,
+            IconRole::Muted,
+            TitleRule::Fixed("Todo"),
+        ),
+        ToolKind::Web => ("web", IconName::Globe, IconRole::Muted, TitleRule::Words),
+        ToolKind::Other => ("other", IconName::Plugin, IconRole::Muted, TitleRule::Name),
+    };
+    KindInfo {
+        slug,
+        icon,
+        color,
+        title,
     }
+}
 
+impl KindInfo {
     fn icon_color(self, failed: bool, theme: &Theme) -> gpui::Hsla {
-        if failed {
-            theme.danger
-        } else {
-            match self {
-                ToolKind::Edit | ToolKind::Write | ToolKind::Task => theme.accent,
-                ToolKind::Bash | ToolKind::Eval => theme.meta,
-                _ => theme.text_muted,
-            }
+        match (failed, self.color) {
+            (true, _) => theme.danger,
+            (false, IconRole::Accent) => theme.accent,
+            (false, IconRole::Meta) => theme.meta,
+            (false, IconRole::Muted) => theme.text_muted,
         }
     }
+}
+
+/// The stable name of `kind` used in the card's test selector (`omp-tool-<slug>`).
+pub fn slug(kind: ToolKind) -> &'static str {
+    kind_info(kind).slug
 }
 
 /// Whether tool `name` modifies files (`edit`, `ast_edit`, `multiedit`, `write`) and participates in
 /// grouped file-edit cards.
 pub fn is_file_edit_tool(name: &str) -> bool {
-    matches!(ToolKind::of(name), ToolKind::Edit | ToolKind::Write)
+    ToolKind::of(name).edits_files()
 }
 
 /// The longest summary a collapsed card shows, in characters.
@@ -114,12 +150,6 @@ pub const SUMMARY_CHARS: usize = 120;
 
 /// The most lines an expanded card shows; the rest are counted.
 pub const BODY_LINES: usize = 400;
-
-fn arg<'a>(run: &'a ToolRun, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|k| run.args.get(*k).and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-}
 
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("").trim()
@@ -158,73 +188,42 @@ pub fn diffstat(diff: &str) -> (usize, usize) {
 /// What a collapsed card says about `run`: the command, path, pattern, query or tasks, at most
 /// [`SUMMARY_CHARS`] characters.
 pub fn summary(run: &ToolRun) -> String {
-    let path = || arg(run, &["path", "file_path", "file"]);
-    let text = match ToolKind::of(&run.name) {
-        ToolKind::Bash => arg(run, &["command", "cmd"])
-            .map(first_line)
-            .unwrap_or_default()
-            .to_owned(),
-        ToolKind::Read => path().unwrap_or_default().to_owned(),
-        ToolKind::Edit => {
-            let stat = edit_diff(run).map(diffstat);
-            match (path(), stat) {
-                (Some(p), Some((a, d))) => format!("{p}  +{a} −{d}"),
-                (None, Some((a, d))) => format!("+{a} −{d}"),
-                (Some(p), None) => p.to_owned(),
-                (None, None) => String::new(),
-            }
-        }
-        ToolKind::Write => {
-            let lines = arg(run, &["content"]).map(|c| c.lines().count());
-            match (path(), lines) {
-                (Some(p), Some(n)) => format!("{p}  {n} lines"),
-                (Some(p), None) => p.to_owned(),
-                (None, _) => String::new(),
-            }
-        }
+    let input = ToolInput::of(run);
+    let text = match input.kind {
+        ToolKind::Bash => input.command.map(first_line).unwrap_or_default().to_owned(),
+        ToolKind::Read => input.path.unwrap_or_default().to_owned(),
+        ToolKind::Edit => match (input.path, edit_diff(run).map(diffstat)) {
+            (Some(p), Some((a, d))) => format!("{p}  +{a} −{d}"),
+            (None, Some((a, d))) => format!("+{a} −{d}"),
+            (Some(p), None) => p.to_owned(),
+            (None, None) => String::new(),
+        },
+        ToolKind::Write => match (input.path, input.content_lines()) {
+            (Some(p), Some(n)) => format!("{p}  {}", plural(n, "line")),
+            (Some(p), None) => p.to_owned(),
+            (None, _) => String::new(),
+        },
         ToolKind::Search => {
-            let what = arg(run, &["pattern", "query", "glob", "symbol"]).unwrap_or_default();
-            match path() {
+            let what = input.pattern.unwrap_or_default();
+            match input.path {
                 Some(p) => format!("{what}  in {p}"),
                 None => what.to_owned(),
             }
         }
-        ToolKind::Eval => arg(run, &["code", "input", "source"])
-            .map(first_line)
-            .unwrap_or_default()
-            .to_owned(),
+        ToolKind::Eval => input.code.map(first_line).unwrap_or_default().to_owned(),
         ToolKind::Task => {
-            let names: Vec<&str> = run
-                .args
-                .get("tasks")
-                .and_then(Value::as_array)
-                .map(|tasks| {
-                    tasks
-                        .iter()
-                        .filter_map(|t| t.get("name").and_then(Value::as_str))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let names: Vec<&str> = input.task_names().collect();
             if names.is_empty() {
-                arg(run, &["agent", "description"])
-                    .unwrap_or_default()
-                    .to_owned()
+                input.task_fallback.unwrap_or_default().to_owned()
             } else {
                 names.join(", ")
             }
         }
-        ToolKind::Todo => {
-            let count = ["todos", "ops", "tasks"]
-                .iter()
-                .find_map(|k| run.args.get(*k).and_then(Value::as_array))
-                .map_or(0, Vec::len);
-            if count == 0 {
-                "update the todo list".to_owned()
-            } else {
-                format!("{count} changes")
-            }
-        }
-        ToolKind::Web => arg(run, &["query", "url"]).unwrap_or_default().to_owned(),
+        ToolKind::Todo => match input.todo_changes() {
+            0 => "update the todo list".to_owned(),
+            n => plural(n, "change"),
+        },
+        ToolKind::Web => input.web_target.unwrap_or_default().to_owned(),
         ToolKind::Other => match &run.args {
             Value::Object(map) if map.is_empty() => String::new(),
             Value::Null => String::new(),
@@ -236,18 +235,12 @@ pub fn summary(run: &ToolRun) -> String {
 
 /// The card's title: the tool's name as omp's terminal UI labels the kind.
 pub fn title(run: &ToolRun) -> SharedString {
-    match ToolKind::of(&run.name) {
-        ToolKind::Bash => "Bash".into(),
-        ToolKind::Read => "Read".into(),
-        ToolKind::Edit => "Edit".into(),
-        ToolKind::Write => "Write".into(),
-        ToolKind::Search => SharedString::from(capitalise(&run.name)),
-        ToolKind::Eval => "Python".into(),
-        ToolKind::Task => "Task".into(),
-        ToolKind::Todo => "Todo".into(),
-        ToolKind::Web => SharedString::from(capitalise(&run.name.replace('_', " "))),
-        ToolKind::Other if run.name.is_empty() => "Tool".into(),
-        ToolKind::Other => SharedString::from(run.name.clone()),
+    match kind_info(ToolKind::of(&run.name)).title {
+        TitleRule::Fixed(title) => title.into(),
+        TitleRule::Capitalised => capitalise(&run.name).into(),
+        TitleRule::Words => capitalise(&run.name.replace('_', " ")).into(),
+        TitleRule::Name if run.name.is_empty() => "Tool".into(),
+        TitleRule::Name => run.name.clone().into(),
     }
 }
 
@@ -265,6 +258,96 @@ pub fn clip_lines(text: &str) -> (&str, usize) {
         Some((cut, _)) => (&text[..cut], text[cut + 1..].lines().count()),
         None => (text, 0),
     }
+}
+
+/// How long after a click a card body still plays its enter animation.
+const TOGGLE_WINDOW: Duration = Duration::from_millis(600);
+/// Period of the running-badge breathing.
+const RUNNING_PERIOD: Duration = Duration::from_millis(1600);
+
+// Both are read and written only while the transcript entity renders its rows or handles a click on one, and
+// the click handlers notify that entity, so a cached transcript never draws a stale value.
+thread_local! {
+    static AMBIENT: Cell<bool> = const { Cell::new(false) };
+    static TOGGLED: RefCell<HashMap<String, Instant>> = RefCell::new(HashMap::new());
+}
+
+/// Tells the cards whether looping effects (the running badge) may animate. The transcript sets this from
+/// `xctx_ui::motion::ambient_enabled` before it builds each row; it is false when the window is inactive or
+/// motion is reduced.
+pub fn set_ambient(enabled: bool) {
+    AMBIENT.with(|a| a.set(enabled));
+}
+
+fn ambient() -> bool {
+    AMBIENT.with(Cell::get)
+}
+
+/// Records that the user just toggled the card `id`, so its body animates in once. Content that is merely
+/// scrolled back into view never replays the animation.
+fn mark_toggled(id: &str) {
+    TOGGLED.with(|t| {
+        let mut t = t.borrow_mut();
+        t.retain(|_, at| at.elapsed() < TOGGLE_WINDOW);
+        t.insert(id.to_owned(), Instant::now());
+    });
+}
+
+fn recently_toggled(id: &str) -> bool {
+    TOGGLED.with(|t| {
+        t.borrow()
+            .get(id)
+            .is_some_and(|at| at.elapsed() < TOGGLE_WINDOW)
+    })
+}
+
+/// Vertical slide, in px, for an enter animation at spring value `v` (overshoots slightly past 0).
+fn enter_slide(v: f32, distance: f32) -> gpui::Pixels {
+    px((1.0 - v) * distance)
+}
+
+/// The state indicator of one card. A call that finishes while on screen springs its check or badge in with a
+/// small overshoot; a running call breathes while ambient motion is allowed. A card first drawn already
+/// finished shows its indicator at rest.
+fn animated_state_indicator(run_id: &str, state: ToolState, theme: &Theme) -> AnyElement {
+    let finished = matches!(state, ToolState::Done | ToolState::Failed);
+    let inner = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(state_indicator(state, theme));
+    // The pulse sits inside the spring so the spring's element state survives Running -> Done and animates
+    // from 0 to 1 when a call completes; a card first drawn finished starts at its target and stays at rest.
+    let inner = if state == ToolState::Running && ambient() {
+        inner
+            .with_animation(
+                SharedString::from(format!("omp-tool-pulse-{run_id}")),
+                ambient_animation(RUNNING_PERIOD),
+                |el, t| el.opacity(pulse_between(t, 0.55, 1.0)),
+            )
+            .into_any_element()
+    } else {
+        inner.into_any_element()
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(inner)
+        .with_spring(
+            SharedString::from(format!("omp-tool-state-{run_id}")),
+            SpringAnimation::new(SPRING_BOUNCY).to(if finished { 1.0f32 } else { 0.0 }),
+            move |el, v| {
+                if finished {
+                    el.relative()
+                        .top(enter_slide(v, 6.0))
+                        .opacity(v.clamp(0.0, 1.0))
+                } else {
+                    el
+                }
+            },
+        )
+        .into_any_element()
 }
 
 fn state_indicator(state: ToolState, theme: &Theme) -> AnyElement {
@@ -294,52 +377,73 @@ fn next_sel<'a>(
     })
 }
 
+/// The highlight cache key of code block `part` of call `run_id`.
+fn block_key(run_id: &str, part: u8) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    run_id.hash(&mut hasher);
+    part.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The code blocks of one card body, keyed into the row's highlight cache by the call and their place.
+struct BodyBlocks<'a, 's> {
+    run_id: &'a str,
+    select: Option<(&'a SelectContext, usize, &'s mut usize)>,
+    highlights: Option<&'a HighlightCache>,
+}
+
+impl BodyBlocks<'_, '_> {
+    fn code(&mut self, part: u8, lang: &str, text: &str, diff: bool, theme: &Theme) -> AnyElement {
+        code_block(
+            CodeBlock {
+                lang,
+                text,
+                diff,
+                select: next_sel(&mut self.select),
+                highlights: self
+                    .highlights
+                    .map(|cache| (cache, block_key(self.run_id, part))),
+            },
+            theme,
+        )
+    }
+}
+
 fn body(
     run: &ToolRun,
+    input: &ToolInput<'_>,
     select: Option<(&SelectContext, usize, &mut usize)>,
+    highlights: Option<&HighlightCache>,
     theme: &Theme,
 ) -> AnyElement {
-    let kind = ToolKind::of(&run.name);
+    let kind = input.kind;
     let failed = run.state == ToolState::Failed;
-    let file_lang = arg(run, &["path", "file_path", "file"])
+    let file_lang = input
+        .path
         .and_then(xctx_ui::language_for_path)
         .unwrap_or("");
+    let mut blocks = BodyBlocks {
+        run_id: &run.id,
+        select,
+        highlights,
+    };
     let mut parts: Vec<AnyElement> = Vec::new();
-    let mut select = select;
     match kind {
         ToolKind::Bash => {
-            if let Some(command) = arg(run, &["command", "cmd"]) {
-                parts.push(code_block_selectable_lang(
-                    "sh",
-                    &format!("$ {command}"),
-                    false,
-                    next_sel(&mut select),
-                    theme,
-                ));
+            if let Some(command) = input.command {
+                parts.push(blocks.code(0, "sh", &format!("$ {command}"), false, theme));
             }
         }
         ToolKind::Eval => {
-            if let Some(code) = arg(run, &["code", "input", "source"]) {
-                let eval_lang = arg(run, &["language", "lang"]).unwrap_or("py");
-                parts.push(code_block_selectable_lang(
-                    eval_lang,
-                    clip_lines(code).0,
-                    false,
-                    next_sel(&mut select),
-                    theme,
-                ));
+            if let Some(code) = input.code {
+                let lang = input.language.unwrap_or("py");
+                parts.push(blocks.code(0, lang, clip_lines(code).0, false, theme));
             }
         }
         ToolKind::Write if !failed => {
-            if let Some(content) = arg(run, &["content"]) {
+            if let Some(content) = input.content {
                 let (shown, more) = clip_lines(content);
-                parts.push(code_block_selectable_lang(
-                    file_lang,
-                    shown,
-                    false,
-                    next_sel(&mut select),
-                    theme,
-                ));
+                parts.push(blocks.code(0, file_lang, shown, false, theme));
                 if more > 0 {
                     parts.push(more_lines(more, theme));
                 }
@@ -349,12 +453,7 @@ fn body(
         ToolKind::Edit if !failed => {
             if let Some(diff) = edit_diff(run) {
                 let (shown, more) = clip_lines(diff);
-                parts.push(code_block_selectable(
-                    shown,
-                    true,
-                    next_sel(&mut select),
-                    theme,
-                ));
+                parts.push(blocks.code(0, "", shown, true, theme));
                 if more > 0 {
                     parts.push(more_lines(more, theme));
                 }
@@ -366,7 +465,7 @@ fn body(
     if !run.output.is_empty() {
         let (shown, more) = clip_lines(&run.output);
         let block = if failed {
-            let content: AnyElement = if let Some((ctx, seg)) = next_sel(&mut select) {
+            let content: AnyElement = if let Some((ctx, seg)) = next_sel(&mut blocks.select) {
                 selectable_plain(seg, shown.to_owned(), ctx, theme)
             } else {
                 shown.to_owned().into_any_element()
@@ -385,28 +484,20 @@ fn body(
                 .child(content)
                 .into_any_element()
         } else {
-            let out_lang = if kind == ToolKind::Read {
+            let lang = if kind == ToolKind::Read {
                 file_lang
             } else {
                 ""
             };
-            code_block_selectable_lang(out_lang, shown, false, next_sel(&mut select), theme)
+            blocks.code(1, lang, shown, false, theme)
         };
         parts.push(block);
         if more > 0 {
             parts.push(more_lines(more, theme));
         }
-    } else if kind == ToolKind::Other || parts.is_empty() {
+    } else if (kind == ToolKind::Other || parts.is_empty()) && !run.args.is_null() {
         let args = serde_json::to_string_pretty(&run.args).unwrap_or_default();
-        if !run.args.is_null() {
-            parts.push(code_block_selectable_lang(
-                "json",
-                &args,
-                false,
-                next_sel(&mut select),
-                theme,
-            ));
-        }
+        parts.push(blocks.code(2, "json", &args, false, theme));
     }
     column(parts)
 }
@@ -415,7 +506,7 @@ fn more_lines(count: usize, theme: &Theme) -> AnyElement {
     div()
         .text_size(Theme::TEXT_XS)
         .text_color(theme.text_subtle)
-        .child(format!("… {count} more lines"))
+        .child(format!("… {} more", plural(count, "line")))
         .into_any_element()
 }
 
@@ -429,96 +520,325 @@ fn column(parts: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-/// The most useful text to copy from `run` (unified diff for `edit`, file content for `write`, command/output for
-/// `bash`, output or JSON args for others). Returns `None` when nothing meaningful is available yet.
-pub fn copyable_text(run: &ToolRun) -> Option<String> {
-    let kind = ToolKind::of(&run.name);
+/// Where a call's copy text comes from, found without copying anything.
+enum CopySource<'a> {
+    Text(&'a str),
+    CommandAndOutput(&'a str, &'a str),
+    Args(&'a Value),
+}
+
+fn copy_source(run: &ToolRun) -> Option<CopySource<'_>> {
+    let input = ToolInput::of(run);
     let failed = run.state == ToolState::Failed;
-    match kind {
+    match input.kind {
         ToolKind::Edit if !failed => {
             if let Some(diff) = edit_diff(run) {
-                return Some(diff.to_owned());
+                return Some(CopySource::Text(diff));
             }
         }
         ToolKind::Write if !failed => {
-            if let Some(content) = arg(run, &["content"]) {
-                return Some(content.to_owned());
+            if let Some(content) = input.content {
+                return Some(CopySource::Text(content));
             }
         }
         ToolKind::Bash => {
-            let cmd = arg(run, &["command", "cmd"]);
-            return match (cmd, run.output.is_empty()) {
-                (Some(c), false) => Some(format!("$ {c}\n{}", run.output)),
-                (Some(c), true) => Some(c.to_owned()),
-                (None, false) => Some(run.output.clone()),
+            return match (input.command, run.output.is_empty()) {
+                (Some(c), false) => Some(CopySource::CommandAndOutput(c, &run.output)),
+                (Some(c), true) => Some(CopySource::Text(c)),
+                (None, false) => Some(CopySource::Text(&run.output)),
                 (None, true) => None,
             };
         }
         ToolKind::Eval => {
             if !run.output.is_empty() {
-                return Some(run.output.clone());
+                return Some(CopySource::Text(&run.output));
             }
-            if let Some(code) = arg(run, &["code", "input", "source"]) {
-                return Some(code.to_owned());
+            if let Some(code) = input.code {
+                return Some(CopySource::Text(code));
             }
         }
         _ => {}
     }
     if !run.output.is_empty() {
-        return Some(run.output.clone());
+        return Some(CopySource::Text(&run.output));
     }
-    if !run.args.is_null() {
-        let pretty = serde_json::to_string_pretty(&run.args).unwrap_or_default();
-        if !pretty.is_empty() && pretty != "{}" {
-            return Some(pretty);
-        }
+    match &run.args {
+        Value::Null => None,
+        Value::Object(map) if map.is_empty() => None,
+        args => Some(CopySource::Args(args)),
     }
-    None
+}
+
+/// Whether `run` has text worth copying that is not blank.
+fn has_copyable_text(run: &ToolRun) -> bool {
+    match copy_source(run) {
+        Some(CopySource::Text(text)) => !text.trim_end().is_empty(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The most useful text to copy from `run` (unified diff for `edit`, file content for `write`, command/output for
+/// `bash`, output or JSON args for others). Returns `None` when nothing meaningful is available yet.
+pub fn copyable_text(run: &ToolRun) -> Option<String> {
+    copy_source(run).map(|source| match source {
+        CopySource::Text(text) => text.to_owned(),
+        CopySource::CommandAndOutput(command, output) => format!("$ {command}\n{output}"),
+        CopySource::Args(args) => serde_json::to_string_pretty(args).unwrap_or_default(),
+    })
 }
 
 /// Short tooltip label describing what the Copy button copies for `run`.
 pub fn copy_tooltip(run: &ToolRun) -> &'static str {
-    match ToolKind::of(&run.name) {
+    let input = ToolInput::of(run);
+    match input.kind {
         ToolKind::Edit if edit_diff(run).is_some() => "Copy diff",
-        ToolKind::Write if arg(run, &["content"]).is_some() => "Copy written content",
+        ToolKind::Write if input.content.is_some() => "Copy written content",
         ToolKind::Bash if run.output.is_empty() => "Copy command",
         ToolKind::Bash => "Copy command and output",
         _ => "Copy tool output",
     }
 }
 
-type Toggle = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
-/// A card for `run`: a header row (icon, title, summary, state) that toggles `expanded` through `on_toggle`, and
-/// the body when expanded. Failed calls are outlined in the danger colour. Test selectors: `omp-tool-<slug>` on
-/// the header, `omp-tool-expanded` on an open body, `omp-tool-error` on a failed call's output.
-pub fn card(run: &ToolRun, expanded: bool, on_toggle: Toggle, theme: &Theme) -> AnyElement {
-    card_with_copy(run, expanded, on_toggle, None, None, theme)
+/// The Copy button for one call, copying [`copyable_text`] when clicked; `None` when it has nothing to copy.
+fn tool_copy_button(
+    id: String,
+    run: &Arc<ToolRun>,
+    tooltip: &'static str,
+    copied: Option<&str>,
+    on_copy: Option<&CopyCallback>,
+) -> Option<Button> {
+    let on_copy = on_copy.filter(|_| has_copyable_text(run))?.clone();
+    let run = Arc::clone(run);
+    Some(
+        CopyButton::new(id, format!("tool-{}", run.id))
+            .tooltip(tooltip)
+            .selector(format!("omp-copy-tool-{}", run.id))
+            .build(copied, on_copy, move || copyable_text(&run)),
+    )
 }
 
-/// Like [`card`], plus a one-click Copy button in the header (copies diff, written content, command, or output
-/// without toggling expansion).
-pub fn card_with_copy(
-    run: &ToolRun,
-    expanded: bool,
-    on_toggle: Toggle,
-    copied: Option<&str>,
-    on_copy: Option<CopyCallback>,
-    theme: &Theme,
-) -> AnyElement {
-    let mut seg_ix = 0usize;
-    card_interactive(
+type Toggle = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// What [`card`] draws.
+pub struct CardProps<'a> {
+    /// The call.
+    pub run: &'a Arc<ToolRun>,
+    /// Whether its body shows.
+    pub expanded: bool,
+    /// Called when the header is clicked.
+    pub on_toggle: Toggle,
+    /// The copy key showing its "Copied" state, if any.
+    pub copied: Option<&'a str>,
+    /// One-click Copy callback; no Copy button without it.
+    pub on_copy: Option<CopyCallback>,
+    /// Open-file callback for read, edit and write cards; no Open button without it.
+    pub on_open_file: Option<OpenFileHandler>,
+    /// The worktree root, to show paths relative to it.
+    pub worktree_root: Option<&'a str>,
+    /// Mouse-drag selection over the body's text, when the card takes part in it.
+    pub select: Option<&'a SelectContext>,
+    /// The transcript row the card sits on, for selection segment ids.
+    pub row_ix: usize,
+    /// The row's highlight cache for the body's code blocks.
+    pub highlights: Option<&'a HighlightCache>,
+}
+
+/// A card for one call: a header row (chevron, icon, title, summary, state, and on hover Open and Copy) that
+/// toggles through `on_toggle`, and the body when expanded. Failed calls are outlined in the danger colour. Test
+/// selectors: `omp-tool-<slug>` on the header, `omp-tool-expanded` on an open body, `omp-tool-error` on a failed
+/// call's output, `omp-open-tool-<id>` and `omp-copy-tool-<id>` on its buttons.
+pub fn card(props: CardProps<'_>, seg_ix: &mut usize, theme: &Theme) -> AnyElement {
+    let CardProps {
         run,
         expanded,
         on_toggle,
         copied,
         on_copy,
-        None,
-        None,
-        0,
-        &mut seg_ix,
-        theme,
-    )
+        on_open_file,
+        worktree_root,
+        select,
+        row_ix,
+        highlights,
+    } = props;
+    let input = ToolInput::of(run);
+    let kind = input.kind;
+    let info = kind_info(kind);
+    let failed = run.state == ToolState::Failed;
+    let selector = format!("omp-tool-{}", info.slug);
+    let hover = theme.hover;
+    let toggled_id = run.id.clone();
+    let on_toggle: Toggle = Box::new(move |event, window, cx| {
+        mark_toggled(&toggled_id);
+        on_toggle(event, window, cx);
+    });
+    let edit_stat = (kind == ToolKind::Edit)
+        .then(|| edit_diff(run).map(diffstat))
+        .flatten();
+    let edit_line = (kind == ToolKind::Edit)
+        .then(|| edit_change_preview(run).0)
+        .flatten();
+    let file_path = matches!(kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write)
+        .then_some(input.path)
+        .flatten();
+    let path_tip: Option<SharedString> = file_path.map(|p| p.to_owned().into());
+    let header_summary =
+        render_header_summary(run, &input, worktree_root, edit_stat.is_some(), theme);
+    let open_button = on_open_file.zip(file_path).map(|(open, path)| {
+        open_file_button(
+            SharedString::from(format!("omp-tool-open-{}", run.id)),
+            format!("omp-open-tool-{}", run.id),
+            path.to_owned(),
+            open,
+        )
+    });
+    let is_copied = copied == Some(format!("tool-{}", run.id).as_str());
+    let copy_button = tool_copy_button(
+        format!("omp-tool-copy-{}", run.id),
+        run,
+        copy_tooltip(run),
+        copied,
+        on_copy.as_ref(),
+    );
+
+    let group_name: SharedString = format!("omp-tool-group-{}", run.id).into();
+    let has_actions = open_button.is_some() || copy_button.is_some();
+
+    let toggle_area = div()
+        .id(SharedString::from(format!("omp-tool-header-{}", run.id)))
+        .debug_selector(move || selector)
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(7.0))
+        .h(px(30.0))
+        .px(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .when_some(path_tip, |el, tip| {
+            el.tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
+        })
+        .on_click(on_toggle)
+        .child(chevron(expanded, theme))
+        .child(
+            Icon::new(info.icon)
+                .size(IconSize::Xs)
+                .color(info.icon_color(failed, theme)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(Theme::TEXT_SM)
+                .text_color(if failed { theme.danger } else { theme.text })
+                .child(title(run)),
+        )
+        .child(header_summary)
+        .children(edit_line.map(|line| {
+            div()
+                .flex_none()
+                .px(px(5.0))
+                .py(px(0.5))
+                .rounded(px(4.0))
+                .bg(theme.glass(theme.raised, 0.45))
+                .font_family("Menlo")
+                .text_size(px(10.5))
+                .text_color(theme.text_subtle)
+                .child(format!("L{line}"))
+        }))
+        .children(
+            edit_stat
+                .filter(|&(a, r)| a > 0 || r > 0)
+                .map(|(added, removed)| render_diffstat_pill(added, removed, true, theme)),
+        );
+
+    let actions = has_actions.then(|| {
+        hover_actions(group_name.clone(), is_copied || expanded)
+            .children(open_button)
+            .children(copy_button)
+    });
+
+    let header = div()
+        .flex()
+        .items_center()
+        .w_full()
+        .child(toggle_area)
+        .children(actions)
+        .child(state_slot(animated_state_indicator(
+            &run.id, run.state, theme,
+        )));
+
+    let expanded_body = expanded.then(|| {
+        div()
+            .debug_selector(|| "omp-tool-expanded".to_owned())
+            .w_full()
+            .px(px(10.0))
+            .pt(Theme::SPACE_2)
+            .pb(px(10.0))
+            .border_t_1()
+            .border_color(theme.border_subtle.alpha(0.5))
+            .child(body(
+                run,
+                &input,
+                select.map(|ctx| (ctx, row_ix, seg_ix)),
+                highlights,
+                theme,
+            ))
+            .with_spring(
+                SharedString::from(format!("omp-tool-body-{}", run.id)),
+                {
+                    let spring = SpringAnimation::new(SPRING_SMOOTH).to(1.0f32);
+                    if recently_toggled(&run.id) {
+                        spring.from(0.0)
+                    } else {
+                        spring
+                    }
+                },
+                |el, v| {
+                    el.relative()
+                        .top(enter_slide(v, -8.0))
+                        .opacity(v.clamp(0.0, 1.0))
+                },
+            )
+    });
+
+    let (card_bg, card_border) = card_colors(failed, expanded, theme);
+    div()
+        .group(group_name)
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(card_border)
+        .bg(card_bg)
+        .overflow_hidden()
+        .child(header)
+        .children(expanded_body)
+        .into_any_element()
+}
+
+/// The open/closed chevron at the start of a header.
+fn chevron(open: bool, theme: &Theme) -> Icon {
+    Icon::new(if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    })
+    .size(IconSize::Xs)
+    .color(theme.text_subtle)
+}
+
+/// The padded slot at the end of a header that holds a state indicator.
+fn state_slot(indicator: AnyElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .pl(px(4.0))
+        .pr(px(10.0))
+        .child(indicator)
 }
 
 /// Shorten a file or directory path for tool card headers by stripping `worktree_root` when present,
@@ -764,20 +1084,19 @@ fn render_path_summary(
 
 fn render_header_summary(
     run: &ToolRun,
-    kind: ToolKind,
+    input: &ToolInput<'_>,
     worktree_root: Option<&str>,
     has_edit_stat: bool,
     theme: &Theme,
 ) -> AnyElement {
-    let path = || arg(run, &["path", "file_path", "file"]);
-    match kind {
+    match input.kind {
         ToolKind::Read => {
-            if let Some(p) = path() {
+            if let Some(p) = input.path {
                 return render_path_summary(p, worktree_root, None, theme);
             }
         }
         ToolKind::Edit => {
-            if let Some(p) = path() {
+            if let Some(p) = input.path {
                 return render_path_summary(p, worktree_root, None, theme);
             }
             if has_edit_stat {
@@ -785,24 +1104,15 @@ fn render_header_summary(
             }
         }
         ToolKind::Write => {
-            if let Some(p) = path() {
-                let suffix = arg(run, &["content"]).map(|c| {
-                    let n = c.lines().count();
-                    if n == 1 {
-                        "1 line".to_owned()
-                    } else {
-                        format!("{n} lines")
-                    }
-                });
+            if let Some(p) = input.path {
+                let suffix = input.content_lines().map(|n| plural(n, "line"));
                 return render_path_summary(p, worktree_root, suffix, theme);
             }
         }
         ToolKind::Search => {
-            let what = clip(
-                arg(run, &["pattern", "query", "glob", "symbol"]).unwrap_or_default(),
-                SUMMARY_CHARS,
-            );
-            let scope = path()
+            let what = clip(input.pattern.unwrap_or_default(), SUMMARY_CHARS);
+            let scope = input
+                .path
                 .map(|p| shorten_path(p, worktree_root))
                 .filter(|p| !p.is_empty() && p != ".")
                 .map(|p| clip(&p, 64));
@@ -846,243 +1156,6 @@ fn render_header_summary(
         .text_size(Theme::TEXT_XS)
         .text_color(theme.text_muted)
         .child(summary(run))
-        .into_any_element()
-}
-
-/// Full interactive tool card: expandable, copyable, open-file button for file tools, and selectable output/diff.
-#[allow(clippy::too_many_arguments)]
-pub fn card_interactive(
-    run: &ToolRun,
-    expanded: bool,
-    on_toggle: Toggle,
-    copied: Option<&str>,
-    on_copy: Option<CopyCallback>,
-    on_open_file: Option<OpenFileHandler>,
-    select: Option<&SelectContext>,
-    row_ix: usize,
-    seg_ix: &mut usize,
-    theme: &Theme,
-) -> AnyElement {
-    card_in_worktree(
-        run,
-        expanded,
-        on_toggle,
-        copied,
-        on_copy,
-        on_open_file,
-        None,
-        select,
-        row_ix,
-        seg_ix,
-        theme,
-    )
-}
-
-/// Like [`card_interactive`], shortening displayed file and search paths relative to `worktree_root`.
-#[allow(clippy::too_many_arguments)]
-pub fn card_in_worktree(
-    run: &ToolRun,
-    expanded: bool,
-    on_toggle: Toggle,
-    copied: Option<&str>,
-    on_copy: Option<CopyCallback>,
-    on_open_file: Option<OpenFileHandler>,
-    worktree_root: Option<&str>,
-    select: Option<&SelectContext>,
-    row_ix: usize,
-    seg_ix: &mut usize,
-    theme: &Theme,
-) -> AnyElement {
-    let kind = ToolKind::of(&run.name);
-    let failed = run.state == ToolState::Failed;
-    let selector = format!("omp-tool-{}", kind.slug());
-    let hover = theme.hover;
-    let edit_stat = (kind == ToolKind::Edit)
-        .then(|| edit_diff(run).map(diffstat))
-        .flatten();
-    let edit_line = (kind == ToolKind::Edit)
-        .then(|| edit_change_preview(run).0)
-        .flatten();
-    let file_path = matches!(kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write)
-        .then(|| arg(run, &["path", "file_path", "file"]).map(str::to_owned))
-        .flatten();
-    let path_tip: Option<SharedString> = file_path.as_deref().map(|p| p.to_owned().into());
-    let header_summary =
-        render_header_summary(run, kind, worktree_root, edit_stat.is_some(), theme);
-    let open_button = on_open_file.zip(file_path).map(|(open, path)| {
-        let sel = format!("omp-open-tool-{}", run.id);
-        Button::new(SharedString::from(format!("omp-tool-open-{}", run.id)), "")
-            .icon(IconName::ExternalLink)
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .tooltip("Open file in side panel")
-            .selector(sel)
-            .on_click(move |_, window, cx| open(&path, window, cx))
-    });
-    let copy_key = format!("tool-{}", run.id);
-    let is_copied = copied == Some(copy_key.as_str());
-    let copy_button = on_copy.and_then(|cb| {
-        let payload = copyable_text(run)?;
-        let tip = copy_tooltip(run);
-        let sel = format!("omp-copy-tool-{}", run.id);
-        let key = copy_key.clone();
-        Some(
-            Button::new(
-                SharedString::from(format!("omp-tool-copy-{}", run.id)),
-                if is_copied { "Copied" } else { "" },
-            )
-            .icon(if is_copied {
-                IconName::Check
-            } else {
-                IconName::Copy
-            })
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .tooltip(tip)
-            .selector(sel)
-            .on_click(move |_, _, cx| cb(key.clone(), payload.clone(), cx)),
-        )
-    });
-
-    let group_name: SharedString = format!("omp-tool-group-{}", run.id).into();
-    let has_actions = open_button.is_some() || copy_button.is_some();
-
-    let toggle_area = div()
-        .id(SharedString::from(format!("omp-tool-header-{}", run.id)))
-        .debug_selector(move || selector)
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(px(7.0))
-        .h(px(30.0))
-        .px(px(10.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .when_some(path_tip, |el, tip| {
-            el.tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
-        })
-        .on_click(on_toggle)
-        .child(
-            Icon::new(if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size(IconSize::Xs)
-            .color(theme.text_subtle),
-        )
-        .child(
-            Icon::new(kind.icon())
-                .size(IconSize::Xs)
-                .color(kind.icon_color(failed, theme)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(Theme::TEXT_SM)
-                .text_color(if failed { theme.danger } else { theme.text })
-                .child(title(run)),
-        )
-        .child(header_summary)
-        .children(edit_line.map(|line| {
-            div()
-                .flex_none()
-                .px(px(5.0))
-                .py(px(0.5))
-                .rounded(px(4.0))
-                .bg(theme.glass(theme.raised, 0.45))
-                .font_family("Menlo")
-                .text_size(px(10.5))
-                .text_color(theme.text_subtle)
-                .child(format!("L{line}"))
-        }))
-        .children(
-            edit_stat
-                .filter(|&(a, r)| a > 0 || r > 0)
-                .map(|(added, removed)| render_diffstat_pill(added, removed, true, theme)),
-        );
-
-    let actions = has_actions.then(|| {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.0))
-            .when(!is_copied && !expanded, |row| {
-                row.opacity(0.0)
-                    .group_hover(group_name.clone(), |s| s.opacity(1.0))
-            })
-            .children(open_button)
-            .children(copy_button)
-    });
-
-    let header = div()
-        .flex()
-        .items_center()
-        .w_full()
-        .child(toggle_area)
-        .children(actions)
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .pl(px(4.0))
-                .pr(px(10.0))
-                .child(state_indicator(run.state, theme)),
-        );
-
-    let expanded_body = expanded.then(|| {
-        div()
-            .debug_selector(|| "omp-tool-expanded".to_owned())
-            .w_full()
-            .px(px(10.0))
-            .pt(Theme::SPACE_2)
-            .pb(px(10.0))
-            .border_t_1()
-            .border_color(theme.border_subtle.alpha(0.5))
-            .child(body(run, select.map(|ctx| (ctx, row_ix, seg_ix)), theme))
-    });
-
-    let card_bg = if failed {
-        theme.danger.alpha(0.10)
-    } else if expanded {
-        if theme.is_translucent() {
-            theme.raised.alpha(0.46)
-        } else {
-            theme.raised.alpha(0.65)
-        }
-    } else if theme.is_translucent() {
-        theme.raised.alpha(0.24)
-    } else {
-        theme.raised.alpha(0.32)
-    };
-    let card_border = if failed {
-        theme.tone(Tone::Danger).border
-    } else if expanded {
-        theme
-            .border
-            .alpha(if theme.is_translucent() { 0.72 } else { 1.0 })
-    } else {
-        theme
-            .border_subtle
-            .alpha(if theme.is_translucent() { 0.48 } else { 0.70 })
-    };
-
-    div()
-        .group(group_name)
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(card_border)
-        .bg(card_bg)
-        .overflow_hidden()
-        .child(header)
-        .children(expanded_body)
         .into_any_element()
 }
 
@@ -1137,7 +1210,7 @@ pub struct FileEditGroup<'a> {
     /// Original raw path from the first call, used for `OpenFileHandler` and full-path tooltips.
     pub raw_path: Option<String>,
     /// Chronological list of tool calls touching this file within the contiguous edit run.
-    pub runs: Vec<&'a ToolRun>,
+    pub runs: Vec<&'a Arc<ToolRun>>,
     /// Total added lines summed across `Edit` calls in this file.
     pub added: usize,
     /// Total removed lines summed across `Edit` calls in this file.
@@ -1152,16 +1225,47 @@ pub struct FileEditGroup<'a> {
     pub failed_count: usize,
 }
 
+impl FileEditGroup<'_> {
+    /// The ids of every call in the file, in order.
+    fn ids(&self) -> Vec<String> {
+        self.runs.iter().map(|r| r.id.clone()).collect()
+    }
+
+    /// The calls a click on the file's row opens: all of them when there are a few, else only the failed ones.
+    fn auto_open_ids(&self) -> Vec<String> {
+        if self.runs.len() <= 3 {
+            self.ids()
+        } else {
+            self.runs
+                .iter()
+                .filter(|r| r.state == ToolState::Failed)
+                .map(|r| r.id.clone())
+                .collect()
+        }
+    }
+
+    /// Whether the file's calls have anything to copy.
+    fn has_copyable_text(&self) -> bool {
+        self.runs.iter().any(|r| has_copyable_text(r))
+    }
+
+    /// The file's calls, kept for a copy made later.
+    fn owned_runs(&self) -> Vec<Arc<ToolRun>> {
+        self.runs.iter().map(|r| Arc::clone(r)).collect()
+    }
+}
+
 /// Coalesce a slice of consecutive `Edit`/`Write` tool runs by normalized file path while preserving
 /// first-touched file order.
 pub fn group_edits_by_file<'a>(
-    runs: &[&'a ToolRun],
+    runs: &[&'a Arc<ToolRun>],
     worktree_root: Option<&str>,
 ) -> Vec<FileEditGroup<'a>> {
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
     let mut groups: Vec<FileEditGroup<'a>> = Vec::new();
     for &run in runs {
-        let raw_path = arg(run, &["path", "file_path", "file"]).map(str::to_owned);
+        let input = ToolInput::of(run);
+        let raw_path = input.path.map(str::to_owned);
         let (key, display_path) = match &raw_path {
             Some(p) => {
                 let short = shorten_path(p, worktree_root);
@@ -1169,15 +1273,14 @@ pub fn group_edits_by_file<'a>(
             }
             None => (format!("__anon:{}", run.id), "file".to_owned()),
         };
-        let kind = ToolKind::of(&run.name);
-        let is_write = kind == ToolKind::Write;
-        let (a, r) = if kind == ToolKind::Edit {
+        let is_write = input.kind == ToolKind::Write;
+        let (a, r) = if input.kind == ToolKind::Edit {
             edit_diff(run).map(diffstat).unwrap_or((0, 0))
         } else {
             (0, 0)
         };
         let w_lines = if is_write {
-            arg(run, &["content"]).map_or(0, |c| c.lines().count())
+            input.content_lines().unwrap_or(0)
         } else {
             0
         };
@@ -1214,36 +1317,23 @@ pub fn group_edits_by_file<'a>(
 }
 
 /// Join the diffs (or written content) of every run in a single file into one clipboard payload.
-pub fn combined_edit_diff(runs: &[&ToolRun]) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for &run in runs {
-        if let Some(text) = copyable_text(run) {
-            let trimmed = text.trim_end();
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_owned());
-            }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
+fn combined_edit_diff(runs: &[Arc<ToolRun>]) -> Option<String> {
+    let parts: Vec<String> = runs
+        .iter()
+        .filter_map(|run| copyable_text(run))
+        .map(|text| text.trim_end().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// Join diffs across all files in an edit group with `# <path>` headers for one-click copying.
-pub fn combined_group_diff(groups: &[FileEditGroup<'_>]) -> Option<String> {
-    let mut sections: Vec<String> = Vec::new();
-    for group in groups {
-        if let Some(body) = combined_edit_diff(&group.runs) {
-            sections.push(format!("# {}\n{body}", group.display_path));
-        }
-    }
-    if sections.is_empty() {
-        None
-    } else {
-        Some(sections.join("\n\n"))
-    }
+fn combined_group_diff(files: &[(String, Vec<Arc<ToolRun>>)]) -> Option<String> {
+    let sections: Vec<String> = files
+        .iter()
+        .filter_map(|(path, runs)| combined_edit_diff(runs).map(|body| format!("# {path}\n{body}")))
+        .collect();
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
 /// Default whether a multi-file edit group starts with its file list visible: open for 2..=8 files or
@@ -1270,7 +1360,7 @@ pub struct EditGroupProps<'a> {
     /// Stable identifier for this group (the first tool call's id).
     pub group_id: &'a str,
     /// Consecutive `Edit`/`Write` tool runs in transcript order.
-    pub runs: &'a [&'a ToolRun],
+    pub runs: &'a [&'a Arc<ToolRun>],
     /// Explicit open/closed override for a multi-file group, if the user toggled its header.
     pub group_open_override: Option<bool>,
     /// Set of expanded multi-edit file keys (keyed by each file's first tool call id).
@@ -1297,38 +1387,90 @@ pub struct EditGroupProps<'a> {
     pub select: Option<&'a SelectContext>,
     /// Transcript row index for `SegmentId` registration.
     pub row_ix: usize,
+    /// The row's highlight cache for the diffs' and contents' code blocks.
+    pub highlights: Option<&'a HighlightCache>,
 }
 
 fn edit_count_label(count: usize, only_writes: bool) -> String {
-    match (count, only_writes) {
-        (1, true) => "1 write".to_owned(),
-        (n, true) => format!("{n} writes"),
-        (1, false) => "1 edit".to_owned(),
-        (n, false) => format!("{n} edits"),
+    plural(count, if only_writes { "write" } else { "edit" })
+}
+
+/// A small rounded count chip (`3 edits`).
+fn count_chip(label: String, bg: gpui::Hsla, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(10.5))
+        .text_color(theme.text_muted)
+        .child(label)
+}
+
+/// A muted monospace label after a file name (`12 lines`).
+fn subtle_mono(label: String, theme: &Theme) -> gpui::Div {
+    div()
+        .flex_none()
+        .font_family("Menlo")
+        .text_size(Theme::TEXT_XS)
+        .text_color(theme.text_subtle)
+        .child(label)
+}
+
+/// A file's directory after its name, or a spacer when it has none.
+fn dir_label(dir: Option<String>, theme: &Theme) -> gpui::Div {
+    match dir {
+        Some(d) => div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_family("Menlo")
+            .text_size(Theme::TEXT_XS)
+            .text_color(theme.text_subtle)
+            .child(d),
+        None => div().flex_1(),
     }
 }
 
-fn write_lines_label(lines: usize) -> String {
-    if lines == 1 {
-        "1 line".to_owned()
-    } else {
-        format!("{lines} lines")
-    }
+/// The Copy button for every call touching one file.
+fn file_copy_button(
+    id: String,
+    key: String,
+    selector: String,
+    tooltip: &'static str,
+    file: &FileEditGroup<'_>,
+    copied: Option<&str>,
+    on_copy: Option<&CopyCallback>,
+) -> Option<Button> {
+    let on_copy = on_copy.filter(|_| file.has_copyable_text())?.clone();
+    let runs = file.owned_runs();
+    Some(
+        CopyButton::new(id, key)
+            .tooltip(tooltip)
+            .selector(selector)
+            .build(copied, on_copy, move || combined_edit_diff(&runs)),
+    )
+}
+
+/// The parts of [`EditGroupProps`] a file's expanded body needs.
+struct FileBodyProps<'a> {
+    group_id: &'a str,
+    open_tools: &'a HashSet<String>,
+    on_toggle_hunk: &'a ToggleHunkCallback,
+    on_set_file_hunks: &'a SetFileHunksCallback,
+    copied: Option<&'a str>,
+    on_copy: Option<&'a CopyCallback>,
+    select: Option<&'a SelectContext>,
+    row_ix: usize,
+    highlights: Option<&'a HighlightCache>,
 }
 
 /// Render an expanded file's hunks inside an edit group card.
-#[allow(clippy::too_many_arguments)]
 fn render_file_edit_body(
-    group_id: &str,
+    props: &FileBodyProps<'_>,
     file_ix: usize,
     file: &FileEditGroup<'_>,
-    open_tools: &HashSet<String>,
-    on_toggle_hunk: &ToggleHunkCallback,
-    on_set_file_hunks: &SetFileHunksCallback,
-    copied: Option<&str>,
-    on_copy: Option<&CopyCallback>,
-    select: Option<&SelectContext>,
-    row_ix: usize,
     seg_ix: &mut usize,
     theme: &Theme,
 ) -> AnyElement {
@@ -1337,10 +1479,10 @@ fn render_file_edit_body(
             .border_subtle
             .alpha(if theme.is_translucent() { 0.30 } else { 0.48 });
     let body_bg = theme.glass(theme.surface, 0.20);
+    let select = props.select;
 
     // Single edit in this file: show its diff/content directly with zero extra chrome.
-    if file.runs.len() == 1 {
-        let run = file.runs[0];
+    if let [run] = file.runs.as_slice() {
         return div()
             .debug_selector(|| "omp-tool-expanded".to_owned())
             .w_full()
@@ -1349,20 +1491,25 @@ fn render_file_edit_body(
             .border_t_1()
             .border_color(border_hairline)
             .bg(body_bg)
-            .child(body(run, select.map(|ctx| (ctx, row_ix, seg_ix)), theme))
+            .child(body(
+                run,
+                &ToolInput::of(run),
+                select.map(|ctx| (ctx, props.row_ix, seg_ix)),
+                props.highlights,
+                theme,
+            ))
             .into_any_element();
     }
 
     // Multiple edits to this file: sleek hunk index with line numbers, change previews, and bulk toggle.
-    let all_ids: Vec<String> = file.runs.iter().map(|r| r.id.clone()).collect();
     let open_count = file
         .runs
         .iter()
-        .filter(|r| open_tools.contains(&r.id))
+        .filter(|r| props.open_tools.contains(&r.id))
         .count();
     let all_open = open_count == file.runs.len();
-    let bulk_cb = on_set_file_hunks.clone();
-    let bulk_ids = all_ids.clone();
+    let bulk_cb = props.on_set_file_hunks.clone();
+    let bulk_ids = file.ids();
     let hover = theme.hover;
 
     let sub_toolbar = div()
@@ -1388,7 +1535,7 @@ fn render_file_edit_body(
         )
         .child(
             Button::new(
-                SharedString::from(format!("omp-edit-hunks-btn-{group_id}-{file_ix}")),
+                SharedString::from(format!("omp-edit-hunks-btn-{}-{file_ix}", props.group_id)),
                 if all_open {
                     "Hide diffs"
                 } else {
@@ -1403,46 +1550,29 @@ fn render_file_edit_body(
 
     let mut hunk_rows: Vec<AnyElement> = Vec::with_capacity(file.runs.len());
     for (hunk_ix, &run) in file.runs.iter().enumerate() {
-        let is_open = open_tools.contains(&run.id);
+        let input = ToolInput::of(run);
+        let is_open = props.open_tools.contains(&run.id);
         let failed = run.state == ToolState::Failed;
-        let kind = ToolKind::of(&run.name);
+        let kind = input.kind;
         let stat = (kind == ToolKind::Edit)
             .then(|| edit_diff(run).map(diffstat))
             .flatten();
         let (line_no, snippet) = if kind == ToolKind::Edit {
             edit_change_preview(run)
         } else {
-            let lines = arg(run, &["content"]).map(|c| write_lines_label(c.lines().count()));
-            (None, lines)
+            (None, input.content_lines().map(|n| plural(n, "line")))
         };
         let hunk_group: SharedString = format!("omp-edit-hunk-row-{}", run.id).into();
-        let copy_key = format!("tool-{}", run.id);
-        let is_copied = copied == Some(copy_key.as_str());
-        let copy_btn = on_copy.and_then(|cb| {
-            let payload = copyable_text(run)?;
-            let tip = copy_tooltip(run);
-            let sel = format!("omp-copy-tool-{}", run.id);
-            let cb = cb.clone();
-            let key = copy_key.clone();
-            Some(
-                Button::new(
-                    SharedString::from(format!("omp-edit-hunk-copy-{}", run.id)),
-                    if is_copied { "Copied" } else { "" },
-                )
-                .icon(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip(tip)
-                .selector(sel)
-                .on_click(move |_, _, cx| cb(key.clone(), payload.clone(), cx)),
-            )
-        });
+        let is_copied = props.copied == Some(format!("tool-{}", run.id).as_str());
+        let copy_btn = tool_copy_button(
+            format!("omp-edit-hunk-copy-{}", run.id),
+            run,
+            copy_tooltip(run),
+            props.copied,
+            props.on_copy,
+        );
 
-        let toggle_hunk = on_toggle_hunk.clone();
+        let toggle_hunk = props.on_toggle_hunk.clone();
         let run_id = run.id.clone();
         let sel_id = format!("omp-edit-hunk-{}", run.id);
         let hunk_header = div()
@@ -1471,15 +1601,7 @@ fn render_file_edit_body(
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(move |_, window, cx| toggle_hunk(run_id.clone(), window, cx))
-                    .child(
-                        Icon::new(if is_open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(IconSize::Xs)
-                        .color(theme.text_subtle),
-                    )
+                    .child(chevron(is_open, theme))
                     .child(
                         div()
                             .flex_none()
@@ -1533,43 +1655,26 @@ fn render_file_edit_body(
                             .map(|(a, r)| render_diffstat_pill(a, r, false, theme)),
                     ),
             )
-            .children(copy_btn.map(|btn| {
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .when(!is_copied && !is_open, |row| {
-                        row.opacity(0.0).group_hover(hunk_group, |s| s.opacity(1.0))
-                    })
-                    .child(btn)
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .pl(px(4.0))
-                    .pr(px(10.0))
-                    .child(state_indicator(run.state, theme)),
-            );
-
-        let hunk_body = if is_open {
-            Some(
-                div()
-                    .debug_selector(|| "omp-tool-expanded".to_owned())
-                    .w_full()
-                    .px(px(12.0))
-                    .pt(px(4.0))
-                    .pb(px(8.0))
-                    .child(body(
-                        run,
-                        select.map(|ctx| (ctx, row_ix, &mut *seg_ix)),
-                        theme,
-                    )),
+            .children(
+                copy_btn.map(|btn| hover_actions(hunk_group, is_copied || is_open).child(btn)),
             )
-        } else {
-            None
-        };
+            .child(state_slot(state_indicator(run.state, theme)));
+
+        let hunk_body = is_open.then(|| {
+            div()
+                .debug_selector(|| "omp-tool-expanded".to_owned())
+                .w_full()
+                .px(px(12.0))
+                .pt(px(4.0))
+                .pb(px(8.0))
+                .child(body(
+                    run,
+                    &input,
+                    select.map(|ctx| (ctx, props.row_ix, &mut *seg_ix)),
+                    props.highlights,
+                    theme,
+                ))
+        });
 
         hunk_rows.push(
             div()
@@ -1610,35 +1715,56 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
         .fold(ToolState::Done, |acc, f| merge_tool_state(acc, f.state));
     let any_diff_open = props.runs.iter().any(|r| props.open_tools.contains(&r.id));
     let hover = theme.hover;
-
-    let card_bg = if any_failed {
-        theme.danger.alpha(0.08)
-    } else if any_diff_open {
-        if theme.is_translucent() {
-            theme.raised.alpha(0.36)
-        } else {
-            theme.raised.alpha(0.50)
-        }
-    } else if theme.is_translucent() {
-        theme.raised.alpha(0.24)
-    } else {
-        theme.raised.alpha(0.32)
+    let (card_bg, card_border) = card_colors(any_failed, any_diff_open, theme);
+    let body_props = FileBodyProps {
+        group_id: props.group_id,
+        open_tools: props.open_tools,
+        on_toggle_hunk: &props.on_toggle_hunk,
+        on_set_file_hunks: &props.on_set_file_hunks,
+        copied: props.copied,
+        on_copy: props.on_copy.as_ref(),
+        select: props.select,
+        row_ix: props.row_ix,
+        highlights: props.highlights,
     };
-    let card_border = if any_failed {
-        theme.tone(Tone::Danger).border
-    } else if any_diff_open {
-        theme
-            .border
-            .alpha(if theme.is_translucent() { 0.72 } else { 1.0 })
+    let group_icon = Icon::new(if only_writes {
+        IconName::FileText
     } else {
-        theme
-            .border_subtle
-            .alpha(if theme.is_translucent() { 0.50 } else { 0.72 })
+        IconName::PenTool
+    })
+    .size(IconSize::Xs)
+    .color(if any_failed {
+        theme.danger
+    } else {
+        theme.accent
+    });
+    let group_title = |text: String| {
+        div()
+            .flex_none()
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(Theme::TEXT_SM)
+            .text_color(if any_failed { theme.danger } else { theme.text })
+            .child(text)
     };
+    let header_group: SharedString = format!("omp-edit-group-hdr-{}", props.group_id).into();
+    let header_toggle = div()
+        .id(SharedString::from(format!(
+            "omp-edit-group-hdr-toggle-{}",
+            props.group_id
+        )))
+        .debug_selector(|| "omp-edit-group-header".to_owned())
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(7.0))
+        .h(px(32.0))
+        .px(px(10.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover));
 
     // Case 1: All edits touch a single unique file — collapse into one direct file card with no redundant wrapper.
-    if files.len() == 1 {
-        let file = &files[0];
+    if let [file] = files.as_slice() {
         let first_id = file.runs[0].id.clone();
         let file_open = props.open_files.contains(&first_id)
             || file.runs.iter().any(|r| props.open_tools.contains(&r.id));
@@ -1646,62 +1772,34 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
         let dir = dir.map(|d| compact_dir(&d));
         let name = clip(&name, 64);
         let path_tip: Option<SharedString> = file.raw_path.as_ref().map(|p| p.clone().into());
-        let header_group: SharedString = format!("omp-edit-group-hdr-{}", props.group_id).into();
 
         let open_btn = props
             .on_open_file
             .clone()
             .zip(file.raw_path.clone())
             .map(|(open, path)| {
-                let sel = format!("omp-open-tool-{first_id}");
-                Button::new(
+                open_file_button(
                     SharedString::from(format!("omp-edit-file-open-{first_id}")),
-                    "",
+                    format!("omp-open-tool-{first_id}"),
+                    path,
+                    open,
                 )
-                .icon(IconName::ExternalLink)
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Open file in side panel")
-                .selector(sel)
-                .on_click(move |_, window, cx| open(&path, window, cx))
             });
-
         let copy_key = format!("tool-{first_id}");
         let is_copied = props.copied == Some(copy_key.as_str());
-        let copy_btn = props.on_copy.as_ref().and_then(|cb| {
-            let payload = combined_edit_diff(&file.runs)?;
-            let cb = cb.clone();
-            let key = copy_key.clone();
-            let sel = format!("omp-copy-tool-{first_id}");
-            Some(
-                Button::new(
-                    SharedString::from(format!("omp-edit-group-copy-{}", props.group_id)),
-                    if is_copied { "Copied" } else { "" },
-                )
-                .icon(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .variant(ButtonVariant::Ghost)
-                .size(ButtonSize::Compact)
-                .tooltip("Copy combined diff for this file")
-                .selector(sel)
-                .on_click(move |_, _, cx| cb(key.clone(), payload.clone(), cx)),
-            )
-        });
+        let copy_btn = file_copy_button(
+            format!("omp-edit-group-copy-{}", props.group_id),
+            copy_key,
+            format!("omp-copy-tool-{first_id}"),
+            "Copy combined diff for this file",
+            file,
+            props.copied,
+            props.on_copy.as_ref(),
+        );
         let has_actions = open_btn.is_some() || copy_btn.is_some();
 
-        let all_ids: Vec<String> = file.runs.iter().map(|r| r.id.clone()).collect();
-        let auto_open_ids: Vec<String> = if file.runs.len() <= 3 {
-            all_ids.clone()
-        } else {
-            file.runs
-                .iter()
-                .filter(|r| r.state == ToolState::Failed)
-                .map(|r| r.id.clone())
-                .collect()
-        };
+        let all_ids = file.ids();
+        let auto_open_ids = file.auto_open_ids();
         let on_toggle_file = props.on_toggle_file.clone();
         let file_key = first_id.clone();
 
@@ -1711,21 +1809,7 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
             .items_center()
             .w_full()
             .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "omp-edit-group-hdr-toggle-{}",
-                        props.group_id
-                    )))
-                    .debug_selector(|| "omp-edit-group-header".to_owned())
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(7.0))
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
+                header_toggle
                     .when_some(path_tip, |el, tip| {
                         el.tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
                     })
@@ -1738,36 +1822,11 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                             cx,
                         );
                     })
-                    .child(
-                        Icon::new(if file_open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(IconSize::Xs)
-                        .color(theme.text_subtle),
-                    )
-                    .child(
-                        Icon::new(if only_writes {
-                            IconName::FileText
-                        } else {
-                            IconName::PenTool
-                        })
-                        .size(IconSize::Xs)
-                        .color(if any_failed {
-                            theme.danger
-                        } else {
-                            theme.accent
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(Theme::TEXT_SM)
-                            .text_color(if any_failed { theme.danger } else { theme.text })
-                            .child(if only_writes { "Wrote" } else { "Edited" }),
-                    )
+                    .child(chevron(file_open, theme))
+                    .child(group_icon)
+                    .child(group_title(
+                        if only_writes { "Wrote" } else { "Edited" }.to_owned(),
+                    ))
                     .child(
                         div()
                             .flex_none()
@@ -1777,37 +1836,14 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                             .text_color(theme.text.alpha(0.95))
                             .child(name),
                     )
-                    .child(match dir {
-                        Some(d) => div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family("Menlo")
-                            .text_size(Theme::TEXT_XS)
-                            .text_color(theme.text_subtle)
-                            .child(d),
-                        None => div().flex_1(),
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(theme.glass(theme.raised, 0.44))
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted)
-                            .child(edit_count_label(file.runs.len(), file.only_writes)),
-                    )
+                    .child(dir_label(dir, theme))
+                    .child(count_chip(
+                        edit_count_label(file.runs.len(), file.only_writes),
+                        theme.glass(theme.raised, 0.44),
+                        theme,
+                    ))
                     .when(file.only_writes && file.write_lines > 0, |r| {
-                        r.child(
-                            div()
-                                .flex_none()
-                                .font_family("Menlo")
-                                .text_size(Theme::TEXT_XS)
-                                .text_color(theme.text_subtle)
-                                .child(write_lines_label(file.write_lines)),
-                        )
+                        r.child(subtle_mono(plural(file.write_lines, "line"), theme))
                     })
                     .when(total_added > 0 || total_removed > 0, |r| {
                         r.child(render_diffstat_pill(
@@ -1820,45 +1856,19 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
             )
             .when(has_actions, |row| {
                 row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(2.0))
-                        .when(!is_copied && !file_open, |act| {
-                            act.opacity(0.0)
-                                .group_hover(header_group, |s| s.opacity(1.0))
-                        })
+                    hover_actions(header_group, is_copied || file_open)
                         .children(open_btn)
                         .children(copy_btn),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .pl(px(4.0))
-                    .pr(px(10.0))
-                    .child(aggregate_state_indicator(group_state, total_failed, theme)),
-            );
-
-        let expanded = file_open.then(|| {
-            render_file_edit_body(
-                props.group_id,
-                0,
-                file,
-                props.open_tools,
-                &props.on_toggle_hunk,
-                &props.on_set_file_hunks,
-                props.copied,
-                props.on_copy.as_ref(),
-                props.select,
-                props.row_ix,
-                seg_ix,
+            .child(state_slot(aggregate_state_indicator(
+                group_state,
+                total_failed,
                 theme,
-            )
-        });
+            )));
+
+        let expanded =
+            file_open.then(|| render_file_edit_body(&body_props, 0, file, seg_ix, theme));
 
         return div()
             .debug_selector(|| "omp-edit-group".to_owned())
@@ -1885,36 +1895,33 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
     let prefix_tip: Option<SharedString> =
         (!shared_prefix.is_empty()).then(|| shared_prefix.trim_end_matches('/').to_owned().into());
 
-    let header_title = if only_writes {
-        format!("Wrote {} files", files.len())
-    } else {
-        format!("Edited {} files", files.len())
-    };
+    let header_title = format!(
+        "{} {} files",
+        if only_writes { "Wrote" } else { "Edited" },
+        files.len()
+    );
     let show_edit_count = total_edits > files.len();
-    let header_group: SharedString = format!("omp-edit-group-hdr-{}", props.group_id).into();
     let group_copy_key = format!("edit-group-{}", props.group_id);
     let is_group_copied = props.copied == Some(group_copy_key.as_str());
-    let group_copy_btn = props.on_copy.as_ref().and_then(|cb| {
-        let payload = combined_group_diff(&files)?;
-        let cb = cb.clone();
-        let key = group_copy_key.clone();
-        Some(
-            Button::new(
+    let group_copy_btn = props
+        .on_copy
+        .as_ref()
+        .filter(|_| files.iter().any(FileEditGroup::has_copyable_text))
+        .map(|cb| {
+            let sections: Vec<(String, Vec<Arc<ToolRun>>)> = files
+                .iter()
+                .map(|f| (f.display_path.clone(), f.owned_runs()))
+                .collect();
+            CopyButton::new(
                 SharedString::from(format!("omp-edit-group-copy-{}", props.group_id)),
-                if is_group_copied { "Copied" } else { "" },
+                group_copy_key,
             )
-            .icon(if is_group_copied {
-                IconName::Check
-            } else {
-                IconName::Copy
-            })
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
             .tooltip("Copy combined diffs for all files in this batch")
             .selector("omp-copy-edit-group")
-            .on_click(move |_, _, cx| cb(key.clone(), payload.clone(), cx)),
-        )
-    });
+            .build(props.copied, cb.clone(), move || {
+                combined_group_diff(&sections)
+            })
+        });
 
     let header = div()
         .group(header_group.clone())
@@ -1927,21 +1934,7 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                 .alpha(if theme.is_translucent() { 0.14 } else { 0.22 }))
         })
         .child(
-            div()
-                .id(SharedString::from(format!(
-                    "omp-edit-group-hdr-toggle-{}",
-                    props.group_id
-                )))
-                .debug_selector(|| "omp-edit-group-header".to_owned())
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(7.0))
-                .h(px(32.0))
-                .px(px(10.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
+            header_toggle
                 .when_some(prefix_tip, |el, tip| {
                     el.tooltip(move |_, cx| Tooltip::view(tip.clone(), cx))
                 })
@@ -1950,48 +1943,15 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                     let next_open = !group_open;
                     move |_, window, cx| on_toggle_group(next_open, window, cx)
                 })
-                .child(
-                    Icon::new(if group_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(IconSize::Xs)
-                    .color(theme.text_subtle),
-                )
-                .child(
-                    Icon::new(if only_writes {
-                        IconName::FileText
-                    } else {
-                        IconName::PenTool
-                    })
-                    .size(IconSize::Xs)
-                    .color(if any_failed {
-                        theme.danger
-                    } else {
-                        theme.accent
-                    }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(Theme::TEXT_SM)
-                        .text_color(if any_failed { theme.danger } else { theme.text })
-                        .child(header_title),
-                )
+                .child(chevron(group_open, theme))
+                .child(group_icon)
+                .child(group_title(header_title))
                 .when(show_edit_count, |r| {
-                    r.child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(theme.glass(theme.surface, 0.45))
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted)
-                            .child(edit_count_label(total_edits, only_writes)),
-                    )
+                    r.child(count_chip(
+                        edit_count_label(total_edits, only_writes),
+                        theme.glass(theme.surface, 0.45),
+                        theme,
+                    ))
                 })
                 .child(match prefix_label {
                     Some(label) => div()
@@ -2013,26 +1973,12 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                     ))
                 }),
         )
-        .children(group_copy_btn.map(|btn| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .when(!is_group_copied, |act| {
-                    act.opacity(0.0)
-                        .group_hover(header_group, |s| s.opacity(1.0))
-                })
-                .child(btn)
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .pl(px(4.0))
-                .pr(px(10.0))
-                .child(aggregate_state_indicator(group_state, total_failed, theme)),
-        );
+        .children(group_copy_btn.map(|btn| hover_actions(header_group, is_group_copied).child(btn)))
+        .child(state_slot(aggregate_state_indicator(
+            group_state,
+            total_failed,
+            theme,
+        )));
 
     let row_hairline = theme
         .border_subtle
@@ -2041,7 +1987,8 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
     let file_rows = group_open.then(|| {
         let mut rows_el: Vec<AnyElement> = Vec::with_capacity(files.len());
         for (file_ix, file) in files.iter().enumerate() {
-            let first_id = file.runs[0].id.clone();
+            let first = file.runs[0];
+            let first_id = first.id.clone();
             let is_single_run = file.runs.len() == 1;
             let file_open = if is_single_run {
                 props.open_tools.contains(&first_id)
@@ -2067,68 +2014,39 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                     .clone()
                     .zip(file.raw_path.clone())
                     .map(|(open, path)| {
-                        let sel = format!("omp-open-tool-{first_id}");
-                        Button::new(
+                        open_file_button(
                             SharedString::from(format!("omp-edit-file-open-{first_id}")),
-                            "",
+                            format!("omp-open-tool-{first_id}"),
+                            path,
+                            open,
                         )
-                        .icon(IconName::ExternalLink)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .tooltip("Open file in side panel")
-                        .selector(sel)
-                        .on_click(move |_, window, cx| open(&path, window, cx))
                     });
 
             let copy_key = format!("edit-file-{}-{file_ix}", props.group_id);
             let is_copied = props.copied == Some(copy_key.as_str());
-            let copy_btn = props.on_copy.as_ref().and_then(|cb| {
-                let payload = combined_edit_diff(&file.runs)?;
-                let cb = cb.clone();
-                let key = copy_key.clone();
-                let sel = format!("omp-copy-edit-file-{file_ix}");
-                Some(
-                    Button::new(
-                        SharedString::from(format!(
-                            "omp-edit-file-copy-{}-{file_ix}",
-                            props.group_id
-                        )),
-                        if is_copied { "Copied" } else { "" },
-                    )
-                    .icon(if is_copied {
-                        IconName::Check
-                    } else {
-                        IconName::Copy
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .size(ButtonSize::Compact)
-                    .tooltip(if is_single_run {
-                        copy_tooltip(file.runs[0])
-                    } else {
-                        "Copy combined diff for this file"
-                    })
-                    .selector(sel)
-                    .on_click(move |_, _, cx| cb(key.clone(), payload.clone(), cx)),
-                )
-            });
+            let copy_btn = file_copy_button(
+                format!("omp-edit-file-copy-{}-{file_ix}", props.group_id),
+                copy_key,
+                format!("omp-copy-edit-file-{file_ix}"),
+                if is_single_run {
+                    copy_tooltip(first)
+                } else {
+                    "Copy combined diff for this file"
+                },
+                file,
+                props.copied,
+                props.on_copy.as_ref(),
+            );
             let has_actions = open_btn.is_some() || copy_btn.is_some();
 
             let toggle_hunk = props.on_toggle_hunk.clone();
             let toggle_file = props.on_toggle_file.clone();
             let single_id = first_id.clone();
             let file_key = first_id.clone();
-            let all_ids: Vec<String> = file.runs.iter().map(|r| r.id.clone()).collect();
-            let auto_open_ids: Vec<String> = if file.runs.len() <= 3 {
-                all_ids.clone()
-            } else {
-                file.runs
-                    .iter()
-                    .filter(|r| r.state == ToolState::Failed)
-                    .map(|r| r.id.clone())
-                    .collect()
-            };
-            let single_line = (is_single_run && ToolKind::of(&file.runs[0].name) == ToolKind::Edit)
-                .then(|| edit_change_preview(file.runs[0]).0)
+            let all_ids = file.ids();
+            let auto_open_ids = file.auto_open_ids();
+            let single_line = (is_single_run && ToolKind::of(&first.name) == ToolKind::Edit)
+                .then(|| edit_change_preview(first).0)
                 .flatten();
 
             let file_header = div()
@@ -2179,15 +2097,7 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                                 );
                             }
                         })
-                        .child(
-                            Icon::new(if file_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(IconSize::Xs)
-                            .color(theme.text_subtle),
-                        )
+                        .child(chevron(file_open, theme))
                         .child(
                             div()
                                 .flex_none()
@@ -2201,28 +2111,16 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                                 })
                                 .child(name),
                         )
-                        .child(match dir {
-                            Some(d) => div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Menlo")
-                                .text_size(Theme::TEXT_XS)
-                                .text_color(theme.text_subtle)
-                                .child(d),
-                            None => div().flex_1(),
-                        })
+                        .child(dir_label(dir, theme))
                         .when(file.runs.len() > 1, |r| {
                             r.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(5.5))
-                                    .py(px(0.5))
-                                    .rounded_full()
-                                    .bg(theme.glass(theme.raised, 0.40))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child(edit_count_label(file.runs.len(), file.only_writes)),
+                                count_chip(
+                                    edit_count_label(file.runs.len(), file.only_writes),
+                                    theme.glass(theme.raised, 0.40),
+                                    theme,
+                                )
+                                .px(px(5.5))
+                                .py(px(0.5)),
                             )
                         })
                         .children(single_line.map(|line| {
@@ -2234,14 +2132,7 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                                 .child(format!("L{line}"))
                         }))
                         .when(file.only_writes && file.write_lines > 0, |r| {
-                            r.child(
-                                div()
-                                    .flex_none()
-                                    .font_family("Menlo")
-                                    .text_size(Theme::TEXT_XS)
-                                    .text_color(theme.text_subtle)
-                                    .child(write_lines_label(file.write_lines)),
-                            )
+                            r.child(subtle_mono(plural(file.write_lines, "line"), theme))
                         })
                         .when(file.added > 0 || file.removed > 0, |r| {
                             r.child(render_diffstat_pill(file.added, file.removed, false, theme))
@@ -2249,50 +2140,19 @@ pub fn edit_group_card(props: EditGroupProps<'_>, seg_ix: &mut usize, theme: &Th
                 )
                 .when(has_actions, |row| {
                     row.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(2.0))
-                            .when(!is_copied && !file_open, |act| {
-                                act.opacity(0.0).group_hover(row_group, |s| s.opacity(1.0))
-                            })
+                        hover_actions(row_group, is_copied || file_open)
                             .children(open_btn)
                             .children(copy_btn),
                     )
                 })
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .pl(px(4.0))
-                        .pr(px(10.0))
-                        .child(aggregate_state_indicator(
-                            file.state,
-                            file.failed_count,
-                            theme,
-                        )),
-                );
-
-            let file_body = if file_open {
-                Some(render_file_edit_body(
-                    props.group_id,
-                    file_ix,
-                    file,
-                    props.open_tools,
-                    &props.on_toggle_hunk,
-                    &props.on_set_file_hunks,
-                    props.copied,
-                    props.on_copy.as_ref(),
-                    props.select,
-                    props.row_ix,
-                    &mut *seg_ix,
+                .child(state_slot(aggregate_state_indicator(
+                    file.state,
+                    file.failed_count,
                     theme,
-                ))
-            } else {
-                None
-            };
+                )));
+
+            let file_body = file_open
+                .then(|| render_file_edit_body(&body_props, file_ix, file, &mut *seg_ix, theme));
 
             rows_el.push(
                 div()
@@ -2371,6 +2231,15 @@ mod tests {
         );
         assert_eq!(
             summary(&run(
+                "write",
+                json!({"path": "a.md", "content": "one\n"}),
+                Value::Null
+            )),
+            "a.md  1 line",
+            "one line is singular, as on the card header and in edit groups"
+        );
+        assert_eq!(
+            summary(&run(
                 "grep",
                 json!({"pattern": "fn main", "path": "src"}),
                 Value::Null
@@ -2430,6 +2299,22 @@ mod tests {
     }
 
     #[test]
+    fn the_kind_table_gives_each_kind_its_slug() {
+        assert_eq!(slug(ToolKind::of("multiedit")), "edit");
+        assert_eq!(slug(ToolKind::of("lsp")), "search");
+        assert_eq!(slug(ToolKind::of("mystery")), "other");
+        assert_eq!(title(&run("", Value::Null, Value::Null)).as_ref(), "Tool");
+        assert_eq!(
+            title(&run("python", Value::Null, Value::Null)).as_ref(),
+            "Python"
+        );
+        assert_eq!(
+            title(&run("grep", Value::Null, Value::Null)).as_ref(),
+            "Grep"
+        );
+    }
+
+    #[test]
     fn copyable_text_picks_diff_content_command_or_output() {
         let edit = run(
             "edit",
@@ -2449,6 +2334,12 @@ mod tests {
         assert_eq!(copyable_text(&bash).as_deref(), Some("cargo test"));
         bash.output = "ok".into();
         assert_eq!(copyable_text(&bash).as_deref(), Some("$ cargo test\nok"));
+
+        let empty = run("wait", json!({}), Value::Null);
+        assert_eq!(copyable_text(&empty), None);
+        assert!(!has_copyable_text(&empty));
+        let blank = run("edit", json!({}), json!({"diff": "\n\n"}));
+        assert!(copyable_text(&blank).is_some() && !has_copyable_text(&blank));
     }
 
     #[test]
@@ -2566,6 +2457,7 @@ mod tests {
         anon.id = "anon".into();
         anon.state = ToolState::Running;
 
+        let (e1, e2, w1, anon) = (Arc::new(e1), Arc::new(e2), Arc::new(w1), Arc::new(anon));
         let runs = vec![&e1, &e2, &w1, &anon];
         let grouped = group_edits_by_file(&runs, Some("/repo"));
         assert_eq!(grouped.len(), 3);
