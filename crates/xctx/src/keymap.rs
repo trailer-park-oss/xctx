@@ -60,6 +60,8 @@ actions!(
         ToggleTranslucency,
         /// Open a new tab with a browser (no key; in the command palette).
         NewBrowserTab,
+        /// Open a new tab running Hypomnema, the agent-history search (no key; in the command palette).
+        NewHypomnemaTab,
     ]
 );
 

@@ -12,6 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xctx-core = { path = "../xctx-core" }
 xctx-layout = { path = "../xctx-layout" }
+xctx-shell = { path = "../xctx-shell" }
 xctx-term = { path = "../xctx-term" }
 xctx-term-view = { path = "../xctx-term-view" }
 xctx-ui = { path = "../xctx-ui" }

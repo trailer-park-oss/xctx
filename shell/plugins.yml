@@ -1,0 +1,11 @@
+# The zsh plugins every xctx terminal loads, in this order. A plugin is the folder plugins/<name>/ holding
+# <name>.plugin.zsh. To change them for yourself, copy this file to `plugins.yml` in xctx's data directory
+# (~/Library/Application Support/xctx); that copy is used instead of this one.
+#
+# `enabled` defaults to true. Keep zsh-syntax-highlighting last: it must load after everything else.
+plugins:
+  - name: xctx-defaults        # coloured ls, tab-completion menu
+  - name: xctx-tools           # fzf, zoxide, bat, kubecolor, when installed
+  - name: powerlevel10k        # the prompt: directory, git branch, status icons
+  - name: zsh-autosuggestions  # grey suggestions from history
+  - name: zsh-syntax-highlighting

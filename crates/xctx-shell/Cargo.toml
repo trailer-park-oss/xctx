@@ -1,0 +1,13 @@
+[package]
+name = "xctx-shell"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "1.3"
+thiserror = "2"
+xctx-core = { path = "../xctx-core" }
+
+[dev-dependencies]
+tempfile = "3"

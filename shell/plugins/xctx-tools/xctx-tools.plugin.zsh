@@ -1,0 +1,35 @@
+# xctx's command-line tool setup. Each line only does something when its program is installed, so a Mac without
+# a tool is unaffected. `shell/Brewfile` lists the tools; install them with `brew bundle --file=Brewfile`.
+
+# fzf: Ctrl-T (files), Ctrl-R (history), Alt-C (directories). Files come from fd when it is installed.
+if (( $+commands[fzf] )); then
+  () {
+    local init
+    init=$(fzf --zsh 2>/dev/null) && eval "$init"
+  }
+  if (( $+commands[fd] )); then
+    export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'
+    export FZF_CTRL_T_COMMAND=$FZF_DEFAULT_COMMAND
+  fi
+fi
+
+# zoxide: `z <part of a path>` jumps to a folder you have used. Its database lives in xctx's folder, not in ~.
+if (( $+commands[zoxide] )); then
+  export _ZO_DATA_DIR="${ZDOTDIR:-$HOME}/zoxide"
+  eval "$(zoxide init zsh)"
+fi
+
+(( $+commands[bat] )) && alias cat='bat --paging=never'
+(( $+commands[kubecolor] )) && alias kubectl=kubecolor
+
+# delta pages `git diff`, `git log -p` and `git show`. Set through git's environment config, so ~/.gitconfig is
+# never touched, and skipped if the environment already sets git config.
+if (( $+commands[delta] && ! ${+GIT_CONFIG_COUNT} )); then
+  export GIT_CONFIG_COUNT=3
+  export GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=delta
+  export GIT_CONFIG_KEY_1=interactive.diffFilter GIT_CONFIG_VALUE_1='delta --color-only'
+  export GIT_CONFIG_KEY_2=delta.navigate GIT_CONFIG_VALUE_2=true
+fi
+
+(( $+commands[lazygit] )) && alias lg=lazygit
+(( $+commands[lazydocker] )) && alias lzd=lazydocker

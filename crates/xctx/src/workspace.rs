@@ -30,9 +30,10 @@ use xctx_ui::{
 use crate::browser::BrowserPane;
 use crate::keymap::{
     ActivateTab, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown, FocusLeft, FocusNext,
-    FocusPrev, FocusRight, FocusUp, NewBrowserSplit, NewBrowserTab, NewTab, NextTab, PrevTab, Quit,
-    ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, SplitDown, SplitRight,
-    TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord, with_key_chord,
+    FocusPrev, FocusRight, FocusUp, NewBrowserSplit, NewBrowserTab, NewHypomnemaTab, NewTab,
+    NextTab, PrevTab, Quit, ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, SplitDown,
+    SplitRight, TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord,
+    with_key_chord,
 };
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
@@ -45,7 +46,14 @@ enum PaneKindChoice {
     Shell,
     /// A browser, on this page (the start page when `None`).
     Browser(Option<String>),
+    /// Hypomnema, the agent-history search, in a terminal. The pane closes when it exits.
+    Hypomnema,
 }
+
+/// What a Hypomnema pane runs in the login shell. If it fails, the pane stays open until Enter so the error can
+/// be read; the shell closes the pane when it exits.
+const HYPOMNEMA_COMMAND: &str =
+    "hypomnema || { printf '\\nhypomnema exited with an error; press Enter to close.'; read _; }";
 
 /// How far one resize key press moves a divider, as a fraction of its split.
 const RESIZE_STEP: f32 = 0.05;
@@ -297,6 +305,12 @@ impl Workspace {
             palette_open: false,
             _subscriptions: subscriptions,
         };
+        // Put the bundled agent skills (Hypomnema) into the coding agents installed on this Mac.
+        if let (Some(bundled), Some(home)) = (xctx_shell::bundled_dir(), home_dir())
+            && let Err(e) = xctx_shell::install_skills(&bundled, &home)
+        {
+            workspace.error(format!("agent skills: {e}"), cx);
+        }
         workspace.new_tab_in(home_dir(), window, cx);
         workspace
     }
@@ -361,8 +375,37 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
-        let config = TerminalConfig::login_shell();
+        let config = self.shell_config(cx);
         self.spawn_terminal(pane, config, cwd, window, cx)
+    }
+
+    /// The login shell, set up to load the app's plugins (`plugins.yml`) instead of the user's own zsh files. If the
+    /// setup cannot be made, say why and return the plain shell.
+    fn shell_config(&mut self, cx: &mut Context<Self>) -> TerminalConfig {
+        let mut config = TerminalConfig::login_shell();
+        let setup = xctx_core::store::data_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| {
+                xctx_shell::prepare(&dir, xctx_shell::bundled_dir().as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        match setup {
+            Ok(zdotdir) => config = config.env("ZDOTDIR", zdotdir.to_string_lossy()),
+            Err(message) => self.error(format!("shell plugins: {message}"), cx),
+        }
+        config
+    }
+
+    /// Start Hypomnema as pane `pane`; see [`HYPOMNEMA_COMMAND`]. Shows the error and returns `None` when it cannot
+    /// start.
+    fn spawn_hypomnema(
+        &mut self,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
+        let config = self.shell_config(cx).args(["-l", "-c", HYPOMNEMA_COMMAND]);
+        self.spawn_terminal(pane, config, None, window, cx)
     }
 
     /// Start `config` in `cwd` (its default when `None` or not a directory) as pane `pane`. Shows the error and
@@ -459,6 +502,7 @@ impl Workspace {
         match kind {
             PaneKindChoice::Shell => self.spawn_pane(pane, cwd, window, cx),
             PaneKindChoice::Browser(url) => self.spawn_browser(pane, url, window, cx),
+            PaneKindChoice::Hypomnema => self.spawn_hypomnema(pane, window, cx),
         }
     }
 
@@ -1122,6 +1166,18 @@ impl Workspace {
                 NewBrowserTab,
                 "New browser tab",
                 &["web", "browser", "page", "url", "localhost"],
+            ),
+            PaletteCommand::new(
+                NewHypomnemaTab,
+                "Search agent history (Hypomnema)",
+                &[
+                    "hypomnema",
+                    "history",
+                    "sessions",
+                    "standup",
+                    "resume",
+                    "agent",
+                ],
             ),
             PaletteCommand::new(CloseTab, "Close tab", &[]),
             PaletteCommand::new(NextTab, "Next tab", &[]),
@@ -1844,6 +1900,8 @@ impl Render for Workspace {
                 .toggle_translucency(window, cx)))
             .on_action(listen!(cx, NewBrowserTab, |this, window, cx| this
                 .new_tab_of(PaneKindChoice::Browser(None), None, window, cx)))
+            .on_action(listen!(cx, NewHypomnemaTab, |this, window, cx| this
+                .new_tab_of(PaneKindChoice::Hypomnema, None, window, cx)))
             .relative()
             .flex()
             .flex_col()

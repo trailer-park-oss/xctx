@@ -8086,6 +8086,7 @@ dependencies = [
  "tempfile",
  "xctx-core",
  "xctx-layout",
+ "xctx-shell",
  "xctx-term",
  "xctx-term-view",
  "xctx-ui",
@@ -8111,6 +8112,17 @@ dependencies = [
 [[package]]
 name = "xctx-layout"
 version = "0.1.0"
+
+[[package]]
+name = "xctx-shell"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+ "thiserror 2.0.21",
+ "xctx-core",
+]
 
 [[package]]
 name = "xctx-term"

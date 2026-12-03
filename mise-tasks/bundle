@@ -11,6 +11,7 @@ DISPLAY_NAME="xctx"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/xctx" "$APP/Contents/MacOS/xctx"
+cp -R shell "$APP/Contents/Resources/shell"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
