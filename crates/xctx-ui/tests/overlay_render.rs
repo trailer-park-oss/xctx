@@ -7,7 +7,8 @@ use gpui::{
     Context, FocusHandle, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
     Window, div, prelude::*, px,
 };
-use xctx_ui::{MotionSettings, Overlay, OverlayPlacement, Theme};
+use xctx_ui::overlay::OverlayPlacement;
+use xctx_ui::{MotionSettings, Overlay, Theme};
 
 struct OverlayHost {
     open: bool,

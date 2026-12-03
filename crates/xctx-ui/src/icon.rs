@@ -23,26 +23,16 @@ use crate::theme::{Theme, Tone};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconName {
     // States
-    /// Active / running spinner ring.
-    Running,
-    /// Warning / needs attention triangle.
-    Warning,
     /// Error / failed circle-x.
     Error,
-    /// Idle / quiet circle.
-    Idle,
     /// Completed / approved checkmark.
     Check,
 
     // Roles and pane kinds
     /// Orchestrator agent coordinating subagents.
     Orchestrator,
-    /// Writer agent editing a repository.
-    Writer,
     /// Shell / terminal pane.
     Terminal,
-    /// Plugin pane or extension.
-    Plugin,
 
     // Shell and pane actions
     /// Search / command palette.
@@ -55,18 +45,12 @@ pub enum IconName {
     ChevronRight,
     /// Back: a chevron pointing left.
     ChevronLeft,
-    /// Expanded disclosure chevron.
-    ChevronDown,
     /// Maximize / zoom pane.
     Maximize,
-    /// Fork competing attempts.
-    Fork,
     /// Refresh / reload.
     Refresh,
     /// Open external link.
     ExternalLink,
-    /// Overflow menu (`…`).
-    More,
 
     // Tools
     /// Locked: a tool waiting for the user's approval.
@@ -75,162 +59,106 @@ pub enum IconName {
     Globe,
     /// A folder: the files tool.
     Folder,
-    /// A text file: the logs tool.
-    FileText,
-    /// Sending a request: the API client tool.
-    Send,
-    /// A pen tool: a design connector.
-    PenTool,
     /// Two arrows pointing inwards: end a zoom.
     Minimize,
     /// Stacked sheets: window appearance (translucency).
     Layers,
     /// The command key: the command palette.
     Command,
-    /// Copy text or diffs to the clipboard.
-    Copy,
 }
 
 impl IconName {
     /// All bundled icons in declaration order, grouped by state, role and action.
     pub const ALL: &'static [Self] = &[
-        Self::Running,
-        Self::Warning,
         Self::Error,
-        Self::Idle,
         Self::Check,
         Self::Orchestrator,
-        Self::Writer,
         Self::Terminal,
-        Self::Plugin,
         Self::Search,
         Self::Plus,
         Self::Close,
         Self::ChevronRight,
         Self::ChevronLeft,
-        Self::ChevronDown,
         Self::Maximize,
-        Self::Fork,
         Self::Refresh,
         Self::ExternalLink,
-        Self::More,
         Self::Lock,
         Self::Globe,
         Self::Folder,
-        Self::FileText,
-        Self::Send,
-        Self::PenTool,
         Self::Minimize,
         Self::Layers,
         Self::Command,
-        Self::Copy,
     ];
 
     /// The asset path used with [`UiAssets`] and [`gpui::svg`].
     pub const fn path(self) -> &'static str {
         match self {
-            Self::Running => "icons/running.svg",
-            Self::Warning => "icons/warning.svg",
             Self::Error => "icons/error.svg",
-            Self::Idle => "icons/idle.svg",
             Self::Check => "icons/check.svg",
             Self::Orchestrator => "icons/orchestrator.svg",
-            Self::Writer => "icons/writer.svg",
             Self::Terminal => "icons/terminal.svg",
-            Self::Plugin => "icons/plugin.svg",
             Self::Search => "icons/search.svg",
             Self::Plus => "icons/plus.svg",
             Self::Close => "icons/close.svg",
             Self::ChevronRight => "icons/chevron-right.svg",
             Self::ChevronLeft => "icons/chevron-left.svg",
-            Self::ChevronDown => "icons/chevron-down.svg",
             Self::Maximize => "icons/maximize.svg",
-            Self::Fork => "icons/fork.svg",
             Self::Refresh => "icons/refresh.svg",
             Self::ExternalLink => "icons/external-link.svg",
-            Self::More => "icons/more.svg",
             Self::Lock => "icons/lock.svg",
             Self::Globe => "icons/globe.svg",
             Self::Folder => "icons/folder.svg",
-            Self::FileText => "icons/file-text.svg",
-            Self::Send => "icons/send.svg",
-            Self::PenTool => "icons/pen-tool.svg",
             Self::Minimize => "icons/minimize.svg",
             Self::Layers => "icons/layers.svg",
             Self::Command => "icons/command.svg",
-            Self::Copy => "icons/copy.svg",
         }
     }
 
     /// Short kebab-case name matching the SVG file stem.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Running => "running",
-            Self::Warning => "warning",
             Self::Error => "error",
-            Self::Idle => "idle",
             Self::Check => "check",
             Self::Orchestrator => "orchestrator",
-            Self::Writer => "writer",
             Self::Terminal => "terminal",
-            Self::Plugin => "plugin",
             Self::Search => "search",
             Self::Plus => "plus",
             Self::Close => "close",
             Self::ChevronRight => "chevron-right",
             Self::ChevronLeft => "chevron-left",
-            Self::ChevronDown => "chevron-down",
             Self::Maximize => "maximize",
-            Self::Fork => "fork",
             Self::Refresh => "refresh",
             Self::ExternalLink => "external-link",
-            Self::More => "more",
             Self::Lock => "lock",
             Self::Globe => "globe",
             Self::Folder => "folder",
-            Self::FileText => "file-text",
-            Self::Send => "send",
-            Self::PenTool => "pen-tool",
             Self::Minimize => "minimize",
             Self::Layers => "layers",
             Self::Command => "command",
-            Self::Copy => "copy",
         }
     }
 
     /// Raw embedded SVG bytes for this icon.
     pub const fn bytes(self) -> &'static [u8] {
         match self {
-            Self::Running => include_bytes!("../assets/icons/running.svg"),
-            Self::Warning => include_bytes!("../assets/icons/warning.svg"),
             Self::Error => include_bytes!("../assets/icons/error.svg"),
-            Self::Idle => include_bytes!("../assets/icons/idle.svg"),
             Self::Check => include_bytes!("../assets/icons/check.svg"),
             Self::Orchestrator => include_bytes!("../assets/icons/orchestrator.svg"),
-            Self::Writer => include_bytes!("../assets/icons/writer.svg"),
             Self::Terminal => include_bytes!("../assets/icons/terminal.svg"),
-            Self::Plugin => include_bytes!("../assets/icons/plugin.svg"),
             Self::Search => include_bytes!("../assets/icons/search.svg"),
             Self::Plus => include_bytes!("../assets/icons/plus.svg"),
             Self::Close => include_bytes!("../assets/icons/close.svg"),
             Self::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg"),
             Self::ChevronLeft => include_bytes!("../assets/icons/chevron-left.svg"),
-            Self::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
             Self::Maximize => include_bytes!("../assets/icons/maximize.svg"),
-            Self::Fork => include_bytes!("../assets/icons/fork.svg"),
             Self::Refresh => include_bytes!("../assets/icons/refresh.svg"),
             Self::ExternalLink => include_bytes!("../assets/icons/external-link.svg"),
-            Self::More => include_bytes!("../assets/icons/more.svg"),
             Self::Lock => include_bytes!("../assets/icons/lock.svg"),
             Self::Globe => include_bytes!("../assets/icons/globe.svg"),
             Self::Folder => include_bytes!("../assets/icons/folder.svg"),
-            Self::FileText => include_bytes!("../assets/icons/file-text.svg"),
-            Self::Send => include_bytes!("../assets/icons/send.svg"),
-            Self::PenTool => include_bytes!("../assets/icons/pen-tool.svg"),
             Self::Minimize => include_bytes!("../assets/icons/minimize.svg"),
             Self::Layers => include_bytes!("../assets/icons/layers.svg"),
             Self::Command => include_bytes!("../assets/icons/command.svg"),
-            Self::Copy => include_bytes!("../assets/icons/copy.svg"),
         }
     }
 
@@ -395,7 +323,7 @@ mod tests {
             );
             assert_eq!(IconName::from_path(icon.path()), Some(icon));
         }
-        assert!(IconName::ALL.len() >= 30);
+        assert!(IconName::ALL.len() >= 18);
     }
 
     #[test]

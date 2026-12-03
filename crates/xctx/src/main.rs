@@ -3,8 +3,6 @@
 
 mod browser;
 mod keymap;
-mod omp;
-mod omp_choice;
 mod tabs;
 mod theme;
 mod ui_prefs;

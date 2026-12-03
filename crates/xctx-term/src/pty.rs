@@ -234,30 +234,6 @@ pub(crate) fn process_group_exists(group: libc::pid_t) -> bool {
     group > 0 && unsafe { libc::kill(-group, 0) } == 0
 }
 
-/// The name of process `pid` (its executable's name, as `ps -c` shows it), on macOS.
-#[cfg(target_os = "macos")]
-pub(crate) fn process_name(pid: libc::pid_t) -> Option<String> {
-    if pid <= 0 {
-        return None;
-    }
-    let mut buffer = [0u8; 256];
-    // SAFETY: `proc_name` writes at most `buffer.len()` bytes into the buffer it is given.
-    let written = unsafe {
-        libc::proc_name(
-            pid,
-            buffer.as_mut_ptr().cast::<libc::c_void>(),
-            buffer.len() as u32,
-        )
-    };
-    let len = usize::try_from(written).ok().filter(|&n| n > 0)?;
-    Some(String::from_utf8_lossy(&buffer[..len.min(buffer.len())]).into_owned())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn process_name(_pid: libc::pid_t) -> Option<String> {
-    None
-}
-
 /// The live working directory of the foreground process (or `fallback_pid`), on macOS.
 pub(crate) fn working_directory(master: &File, fallback_pid: u32) -> Option<std::path::PathBuf> {
     if let Some(group) = foreground_group(master)

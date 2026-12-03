@@ -1,17 +1,15 @@
 # xctx
 
 xctx is a terminal multiplexer for macOS, built with Rust and GPUI: tabs of split panes, where a pane is a
-terminal, an [omp](https://github.com/can1357/oh-my-pi) agent shown as a native chat surface, or a web page. Panes
-and tabs drag anywhere: onto a pane's edge to split, onto a tab to join it, or between tabs to become one. See
+terminal or a web page. Panes and tabs drag anywhere: onto a pane's edge to split, onto a tab to join it, or between tabs to become one. See
 [`docs/architecture.md`](docs/architecture.md) for how it is put together.
 
 ## Keys
 
 | Keys | Does |
 | --- | --- |
-| `⌘T` / `⌘⇧T` | New tab with a shell / with omp |
+| `⌘T` | New tab with a shell |
 | `⌘D` / `⌘⇧D` | Split right / down with a shell |
-| `⌘E` / `⌘⇧E` | Split with omp / with omp's terminal UI |
 | `⌘⇧B` | Split with a browser |
 | `⌘W` / `⌘⌥W` / `⌘⇧W` | Close the pane / the tab / the window |
 | `⌘⌥←→↑↓`, `⌘[` `⌘]` | Move focus between panes |
@@ -27,7 +25,7 @@ and tabs drag anywhere: onto a pane's edge to split, onto a tab to join it, or b
 - Xcode (or Xcode Command Line Tools)
 - [mise](https://mise.jdx.dev/)
 
-Install the pinned toolchain (Rust with `rustfmt` and `clippy`, and omp):
+Install the pinned Rust toolchain (`rustfmt` and `clippy` included):
 
 ```sh
 mise trust
@@ -58,7 +56,6 @@ To try a build without touching your preferences, give it its own data directory
 ```sh
 mise exec -- cargo test -p xctx-layout     # the pane tree and drops
 mise exec -- cargo test -p xctx-term       # terminal sessions and input
-mise exec -- cargo test -p xctx-omp        # omp protocol, recorded conversations
 mise exec -- cargo test -p xctx            # tabs: reorder, merge, move panes
 ```
 

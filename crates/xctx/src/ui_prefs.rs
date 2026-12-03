@@ -1,11 +1,9 @@
-//! The window's choices that outlive a run: whether the window is translucent, and where omp typed at a shell's
-//! prompt runs. Kept in `ui.json` in the data directory, so a bad or missing file only costs the defaults.
+//! The window's choices that outlive a run: whether the window is translucent. Kept in `ui.json` in the data
+//! directory, so a bad or missing file only costs the defaults.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use crate::omp_choice::TypedOmp;
 
 /// The file the preferences live in, inside the data directory.
 const UI_PREFS_FILE: &str = "ui.json";
@@ -16,16 +14,11 @@ const UI_PREFS_FILE: &str = "ui.json";
 pub(crate) struct UiPrefs {
     /// The window lets the blurred desktop show through its chrome and panes.
     pub(crate) translucent: bool,
-    /// Where omp typed at a shell's prompt runs; `None` until the user chose (xctx asks).
-    pub(crate) typed_omp: Option<TypedOmp>,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self {
-            translucent: true,
-            typed_omp: None,
-        }
+        Self { translucent: true }
     }
 }
 
@@ -64,10 +57,7 @@ mod tests {
     fn preferences_round_trip_and_fall_back_to_defaults() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(UiPrefs::load(Some(dir.path())), UiPrefs::default());
-        let prefs = UiPrefs {
-            translucent: false,
-            typed_omp: Some(TypedOmp::Native),
-        };
+        let prefs = UiPrefs { translucent: false };
         prefs.save(&prefs_path(dir.path())).unwrap();
         assert_eq!(UiPrefs::load(Some(dir.path())), prefs);
 
@@ -76,5 +66,16 @@ mod tests {
         // A file from an older build with other keys keeps the defaults for the ones it lacks.
         std::fs::write(prefs_path(dir.path()), br#"{"roster_collapsed":true}"#).unwrap();
         assert_eq!(UiPrefs::load(Some(dir.path())), UiPrefs::default());
+    }
+
+    #[test]
+    fn a_file_with_fields_from_older_versions_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = br#"{ "translucent": false, "typed_omp": "native" }"#;
+        std::fs::write(prefs_path(dir.path()), old).unwrap();
+        assert_eq!(
+            UiPrefs::load(Some(dir.path())),
+            UiPrefs { translucent: false }
+        );
     }
 }

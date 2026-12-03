@@ -5,10 +5,8 @@ edition.workspace = true
 
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui-component = { version = "0.11.0", features = ["syntect"] }
+gpui-component = "0.11.0"
 gpui-kit-assets = "0.11.0"
-syntect = { version = "5.3", default-features = false, features = ["parsing", "dump-load", "regex-fancy"] }
-two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 xctx-layout = { path = "../xctx-layout" }
 xctx-core = { path = "../xctx-core" }
 

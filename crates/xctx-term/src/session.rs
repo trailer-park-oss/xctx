@@ -339,26 +339,6 @@ impl TerminalSession {
         self.shared.emulator.lock().link_at(point)
     }
 
-    /// The name of the program running in the foreground of the terminal (such as `omp` started from the shell),
-    /// when it is not the program the session started; `None` when the session's own program is in front (the
-    /// shell at its prompt) or it cannot be told.
-    pub fn foreground_program(&self) -> Option<String> {
-        let group = self.foreground_job()?;
-        pty::process_name(group)
-    }
-
-    /// Sends `signal` (such as `libc::SIGTERM`) to the job running in the foreground of the terminal, when it is
-    /// not the program the session started. Returns whether there was such a job.
-    pub fn signal_foreground(&self, signal: i32) -> bool {
-        match self.foreground_job() {
-            Some(group) => {
-                pty::signal_process_group(group, signal);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// The foreground process group, unless it is the session's own program.
     fn foreground_job(&self) -> Option<libc::pid_t> {
         pty::foreground_group(&self.master)

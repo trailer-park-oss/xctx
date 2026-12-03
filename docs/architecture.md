@@ -1,7 +1,7 @@
 # Architecture
 
-xctx is a native macOS terminal multiplexer in Rust on GPUI: tabs of split panes, where a pane is a terminal, an omp
-agent (as a native chat surface, see [`omp.md`](omp.md)) or a web page.
+xctx is a native macOS terminal multiplexer in Rust on GPUI: tabs of split panes, where a pane is a terminal or a web
+page.
 
 ## Crates
 
@@ -10,25 +10,21 @@ GPUI; logic that can be tested without a window lives in a crate that does not.
 
 | Crate | GPUI | What it holds |
 | --- | --- | --- |
-| `xctx` | yes | The app: the window, tabs, panes, key bindings, preferences, the omp and browser panes' glue |
+| `xctx` | yes | The app: the window, tabs, panes, key bindings, preferences, the browser pane's glue |
 | `xctx-ui` | yes | Theme, icons, motion, the split view, prompt input, command palette, overlays, buttons |
 | `xctx-term-view` | yes | The terminal pane: draws a session's grid, turns keys and the mouse into input |
-| `xctx-omp-view` | yes | The omp pane: transcript, composer, gates, tool cards, panels |
 | `xctx-web-view` | yes | A live `WKWebView` placed over the browser pane |
 | `xctx-core` | no | The app name, the data directory and atomic writes, the command palette's matching |
 | `xctx-layout` | no | The pane tree: split, close, focus, resize, zoom, drop and graft, and the layout of rectangles |
 | `xctx-term` | no | Terminal sessions: the PTY, the emulator (alacritty_terminal) and input encoding |
-| `xctx-omp` | no | omp's `rpc-ui` protocol: codec, client, frames, commands and the session reducer |
 | `xctx-browser` | no | Which pages the browser pane may open, and its errors |
 
 ```
 xctx ─┬─ xctx-ui ─┬─ xctx-layout
       │           └─ xctx-core
       ├─ xctx-term-view ── xctx-term
-      ├─ xctx-omp-view ─┬─ xctx-omp
-      │                 └─ xctx-ui
       ├─ xctx-web-view ── xctx-browser
-      ├─ xctx-layout, xctx-core, xctx-omp, xctx-term
+      └─ xctx-layout, xctx-core, xctx-term
 ```
 
 ## Tabs, panes and drag and drop
@@ -59,14 +55,14 @@ keep it by construction:
 1. **Nothing slow on the main thread.** No file, process or socket call in a `render`, an action or an event
    handler; they go through `cx.background_executor()` and come back with the result.
 2. **`render` only reads.** It builds elements from state already in memory.
-3. **A notify repaints as little as possible.** State that changes often (a spinner, a terminal, an omp pane) lives
-   in its own entity, drawn as a cached view (`.cached(..)`), so its `cx.notify()` re-renders that view and not the
+3. **A notify repaints as little as possible.** State that changes often (a terminal) lives in its own
+   entity, drawn as a cached view (`.cached(..)`), so its `cx.notify()` re-renders that view and not the
    workspace or the other panes. A cached view draws stale unless every change to what it shows notifies it.
 4. **Terminal output is coalesced** to one snapshot per frame (`TerminalView`'s `wakeup_pending`).
 5. **Motion is bold but bounded.** Springs (`crates/xctx-ui/src/motion.rs`), layout glides and glows, up to 500ms for
    big moves and 80 to 200ms for small feedback. Input is never delayed: handlers are live from the first frame.
    Reduced motion snaps everything to its final state with no frames scheduled. Every animation that is not ambient
-   ends and stops asking for frames; ambient loops (the spinner, the loading sweep) pause while the window is
+   ends and stops asking for frames; ambient loops (the loading sweep) pause while the window is
    inactive. Old content never replays its entrance. Animation runs in small elements of its own, never by
    notifying a large view (a terminal, a transcript) each frame.
 

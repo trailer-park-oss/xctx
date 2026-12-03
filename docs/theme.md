@@ -7,7 +7,7 @@ in `theme.rs` together.
 The palette follows omp's default dark theme (`titanium`): one cool blue-grey family for every neutral, three surface
 levels (`chrome` around the content, `surface` for it, `raised` above it), a second accent (`meta`) for numbers so
 read-outs never compete with buttons, state shown as a tinted background rather than only as text, and an intensity
-ramp for "how much" (omp's thinking effort: grey, lighter grey, accent, gold). omp's own status colours are tuned for
+ramp for "how much" (grey, lighter grey, accent, gold). omp's own status colours are tuned for
 thin terminal glyphs; used as fills they glare, so the palette keeps their structure and lowers their saturation.
 
 ## Tokens
@@ -46,7 +46,7 @@ two columns.
 | `accent_hover` | `#47b2ff` | `#005f9c` | A primary button under the mouse |
 | `on_accent` | `#0f1216` | `#ffffff` | Text on an `accent`, `success` or `danger` fill |
 | `selection` | `accent` at 16% | `accent` at 14% | Selected row background, text selection |
-| `meta` | `#d4c090` | `#7a6118` | Read-outs: cost, token rate, counts, key chords in the palette |
+| `meta` | `#d4c090` | `#7a6118` | Read-outs: counts, key chords in the palette |
 | `success` | `#3ddc84` | `#157a46` | Running, passed, agreed |
 | `warning` | `#ffb347` | `#9a5a00` | Needs you, paused, waiting for approval |
 | `danger` | `#ff5c6a` | `#c6283a` | Failed, blocked, production, destructive actions |

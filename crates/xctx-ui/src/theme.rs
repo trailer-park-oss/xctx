@@ -113,8 +113,6 @@ impl Theme {
     pub const TEXT_MD: Pixels = px(13.0);
     /// Font size of the prompt.
     pub const TEXT_LG: Pixels = px(15.0);
-    /// Font size of headings.
-    pub const TEXT_XL: Pixels = px(20.0);
 
     /// Height of the window's title bar row: the traffic lights, the Roster toggle and the space header.
     pub const TITLE_BAR_HEIGHT: Pixels = px(40.0);
@@ -333,7 +331,7 @@ impl Theme {
 
     /// This theme for a translucent, blurred window: the window chrome and the panes let the blurred desktop
     /// through (chrome more than panes, so the Roster reads as a sidebar), while raised controls, overlays and
-    /// text stay legible. The terminal and omp views take their background from the pane's single `surface`
+    /// text stay legible. The terminal views take their background from the pane's single `surface`
     /// layer, so they turn translucent with the panes.
     pub fn translucent(self) -> Self {
         Self {

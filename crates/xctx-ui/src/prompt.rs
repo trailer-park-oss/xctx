@@ -474,16 +474,6 @@ impl PromptInput {
         self
     }
 
-    /// Change the placeholder.
-    pub fn set_placeholder(
-        &mut self,
-        placeholder: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.placeholder = placeholder.into();
-        cx.notify();
-    }
-
     /// The current text.
     pub fn value(&self) -> &str {
         self.buffer.text()

@@ -1,8 +1,8 @@
 # Working in this repo
 
-xctx is a native macOS terminal multiplexer written in Rust with GPUI: tabs of split panes holding terminals, omp
-agents and web pages. Read `docs/architecture.md` (crates, tabs and panes, performance and motion rules) before
-changing anything; `docs/theme.md` has every colour and `docs/omp.md` the omp protocol notes.
+xctx is a native macOS terminal multiplexer written in Rust with GPUI: tabs of split panes holding terminals and web
+pages. Read `docs/architecture.md` (crates, tabs and panes, performance and motion rules) before changing anything;
+`docs/theme.md` has every colour.
 
 To screenshot the window for a visual check, find its id with `CGWindowListCopyWindowInfo` (the window named `xctx`),
 then run `screencapture -x -o -l <id> file.png`. Synthetic clicks need Accessibility permission and do not work here.

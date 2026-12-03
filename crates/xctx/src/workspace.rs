@@ -29,14 +29,11 @@ use xctx_ui::{
 
 use crate::browser::BrowserPane;
 use crate::keymap::{
-    ActivateTab, AskAgainTypedOmp, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown,
-    FocusLeft, FocusNext, FocusPrev, FocusRight, FocusUp, NewBrowserSplit, NewBrowserTab,
-    NewOmpSplit, NewOmpSplitDown, NewOmpTab, NewOmpTerminalSplit, NewTab, NextTab, PrevTab, Quit,
+    ActivateTab, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown, FocusLeft, FocusNext,
+    FocusPrev, FocusRight, FocusUp, NewBrowserSplit, NewBrowserTab, NewTab, NextTab, PrevTab, Quit,
     ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, SplitDown, SplitRight,
-    SwitchOmpView, TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord,
-    with_key_chord,
+    TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord, with_key_chord,
 };
-use crate::omp::OmpPane;
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
 use crate::ui_prefs::{UiPrefs, prefs_path};
@@ -46,16 +43,9 @@ use crate::ui_prefs::{UiPrefs, prefs_path};
 enum PaneKindChoice {
     /// The login shell.
     Shell,
-    /// An omp agent in xctx's native view.
-    Omp,
-    /// An omp agent in omp's own terminal UI.
-    OmpTerminal,
     /// A browser, on this page (the start page when `None`).
     Browser(Option<String>),
 }
-
-/// How often the shown tab's shells are checked for the program in their foreground.
-const FOREGROUND_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How far one resize key press moves a divider, as a fraction of its split.
 const RESIZE_STEP: f32 = 0.05;
@@ -64,8 +54,6 @@ const RESIZE_STEP: f32 = 0.05;
 pub(crate) enum PaneBody {
     /// A terminal running a shell.
     Terminal(Entity<TerminalView>),
-    /// An omp agent drawn natively.
-    Omp(Box<OmpPane>),
     /// A web page.
     Browser(Box<BrowserPane>),
 }
@@ -75,14 +63,9 @@ pub(crate) struct Pane {
     pub(crate) body: PaneBody,
     /// The title the program set (OSC 0/2), if any.
     title: Option<String>,
-    /// The working directory last read from the terminal (an omp pane's never changes), for the title when the
-    /// program set none and for new panes split from this one.
+    /// The working directory last read from the terminal, for the title when the program set none and for new
+    /// panes split from this one.
     pub(crate) cwd: Option<PathBuf>,
-    /// A terminal pane xctx started on omp's own terminal UI, which can switch to the native view.
-    pub(crate) runs_omp: bool,
-    /// The program in the foreground of its terminal when it is not the shell (such as `omp` typed at the
-    /// prompt), as last checked.
-    foreground: Option<String>,
     _subscription: Option<Subscription>,
 }
 
@@ -93,37 +76,23 @@ impl Pane {
             body,
             title: None,
             cwd,
-            runs_omp: false,
-            foreground: None,
             _subscription: None,
         }
     }
 
-    /// Whether omp's terminal UI runs in it: started so by xctx, or typed at its shell's prompt.
-    pub(crate) fn shows_omp_terminal(&self) -> bool {
-        self.runs_omp || self.foreground.as_deref() == Some("omp")
-    }
-
-    /// The icon it shows in its tab: what runs in it, with omp's terminal UI counted as omp.
+    /// The icon it shows in its tab: what runs in it.
     fn icon(&self) -> IconName {
         match &self.body {
-            PaneBody::Omp(_) => IconName::Writer,
-            PaneBody::Terminal(_) if self.shows_omp_terminal() => IconName::Writer,
             PaneBody::Browser(_) => IconName::Globe,
             PaneBody::Terminal(_) => IconName::Terminal,
         }
-    }
-
-    /// Stop handling its terminal's events, so the terminal can be stopped without its exit closing the pane.
-    pub(crate) fn detach_events(&mut self) {
-        self._subscription = None;
     }
 
     /// The terminal it runs, when it is a terminal pane.
     fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match &self.body {
             PaneBody::Terminal(view) => Some(view),
-            PaneBody::Omp(_) | PaneBody::Browser(_) => None,
+            PaneBody::Browser(_) => None,
         }
     }
 
@@ -137,7 +106,6 @@ impl Pane {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         match &self.body {
             PaneBody::Terminal(view) => view.focus_handle(cx),
-            PaneBody::Omp(omp) => omp.view.focus_handle(cx),
             PaneBody::Browser(browser) => browser.focus.clone(),
         }
     }
@@ -199,10 +167,6 @@ impl Tab {
 
 /// What a pane's header and its tab show: the program's title, else its working directory's name.
 fn pane_title(pane: &Pane) -> String {
-    if pane.runs_omp || matches!(pane.body, PaneBody::Omp(_)) {
-        let dir = pane.cwd.as_deref().map(directory_label);
-        return dir.map_or_else(|| "omp".to_owned(), |dir| format!("omp · {dir}"));
-    }
     if let PaneBody::Browser(browser) = &pane.body {
         return browser.title();
     }
@@ -252,8 +216,6 @@ pub(crate) struct Workspace {
     terminal_font: TerminalFont,
     terminal_theme: TerminalTheme,
     pub(crate) prefs: UiPrefs,
-    /// The dialog asking where omp typed in a shell should run, while it is open.
-    pub(crate) omp_choice: Option<crate::omp_choice::OmpChoice>,
     data_dir: Option<PathBuf>,
     palette: Entity<CommandPalette>,
     palette_open: bool,
@@ -333,53 +295,10 @@ impl Workspace {
             data_dir,
             palette,
             palette_open: false,
-            omp_choice: None,
             _subscriptions: subscriptions,
         };
         workspace.new_tab_in(home_dir(), window, cx);
-        workspace.watch_foreground(window, cx);
         workspace
-    }
-
-    /// Once a second, see which program runs in front of each shell of the shown tab, so a pane where `omp` was
-    /// typed offers its native view.
-    /// When omp starts in front of a shell, [`Workspace::typed_omp_started`] decides what happens.
-    fn watch_foreground(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(FOREGROUND_CHECK).await;
-                let checked = this.update_in(cx, |this, window, cx| {
-                    let Some(tab) = this.tabs.get_mut(this.active) else {
-                        return;
-                    };
-                    let mut changed = false;
-                    let mut omp_started = Vec::new();
-                    for (id, pane) in &mut tab.panes {
-                        let Some(view) = pane.terminal() else {
-                            continue;
-                        };
-                        let now = view.read(cx).session().foreground_program();
-                        if now != pane.foreground {
-                            if now.as_deref() == Some("omp") && !pane.runs_omp {
-                                omp_started.push(*id);
-                            }
-                            pane.foreground = now;
-                            changed = true;
-                        }
-                    }
-                    for pane in omp_started {
-                        this.typed_omp_started(pane, window, cx);
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if checked.is_err() {
-                    return;
-                }
-            }
-        })
-        .detach();
     }
 
     fn fresh_id(&mut self) -> u64 {
@@ -422,27 +341,6 @@ impl Workspace {
         self.tabs[index].panes.get_mut(&pane)
     }
 
-    /// Put `new` in place of pane `pane` (stopping what ran there), and give it the keys when it is the shown
-    /// tab's focused pane.
-    pub(crate) fn replace_pane(
-        &mut self,
-        pane: PaneId,
-        new: Pane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(index) = self.locate(pane) else {
-            return;
-        };
-        let tab = &mut self.tabs[index];
-        let focused = tab.tree.focused() == pane;
-        tab.panes.insert(pane, new);
-        if index == self.active && focused {
-            self.focus_active_pane(window, cx);
-        }
-        cx.notify();
-    }
-
     /// Open a browser on `url` beside the focused pane (in a new tab when there is none).
     pub(crate) fn split_browser_at(
         &mut self,
@@ -464,22 +362,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
         let config = TerminalConfig::login_shell();
-        self.spawn_terminal(pane, config, cwd, false, window, cx)
-    }
-
-    /// omp's own terminal UI with `args` as pane `pane`, working in `cwd`.
-    pub(crate) fn spawn_omp_terminal(
-        &mut self,
-        pane: PaneId,
-        cwd: Option<PathBuf>,
-        args: &[String],
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Pane> {
-        let (shell, shell_args) = crate::omp::terminal_command(args);
-        let config = TerminalConfig::new(shell).args(shell_args);
-        let cwd = cwd.or_else(home_dir);
-        self.spawn_terminal(pane, config, cwd, true, window, cx)
+        self.spawn_terminal(pane, config, cwd, window, cx)
     }
 
     /// Start `config` in `cwd` (its default when `None` or not a directory) as pane `pane`. Shows the error and
@@ -489,7 +372,6 @@ impl Workspace {
         pane: PaneId,
         mut config: TerminalConfig,
         cwd: Option<PathBuf>,
-        runs_omp: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
@@ -497,11 +379,7 @@ impl Workspace {
         if let Some(dir) = &cwd {
             config = config.cwd(dir.clone());
         }
-        let program = if runs_omp {
-            "omp".to_owned()
-        } else {
-            config.program.clone()
-        };
+        let program = config.program.clone();
         let view = match TerminalView::spawn(
             config,
             self.terminal_font.clone(),
@@ -530,8 +408,6 @@ impl Workspace {
             body: PaneBody::Terminal(view),
             title: None,
             cwd,
-            runs_omp,
-            foreground: None,
             _subscription: Some(subscription),
         })
     }
@@ -582,14 +458,6 @@ impl Workspace {
     ) -> Option<Pane> {
         match kind {
             PaneKindChoice::Shell => self.spawn_pane(pane, cwd, window, cx),
-            PaneKindChoice::Omp => {
-                let cwd = cwd
-                    .filter(|dir| dir.is_dir())
-                    .or_else(home_dir)
-                    .unwrap_or_else(|| PathBuf::from("/"));
-                Some(self.spawn_omp(pane, cwd, Vec::new(), window, cx))
-            }
-            PaneKindChoice::OmpTerminal => self.spawn_omp_terminal(pane, cwd, &[], window, cx),
             PaneKindChoice::Browser(url) => self.spawn_browser(pane, url, window, cx),
         }
     }
@@ -627,12 +495,6 @@ impl Workspace {
         {
             browser.view.reload();
         }
-    }
-
-    /// ⌘⇧T: a new tab with an omp agent in the focused pane's directory.
-    fn new_omp_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.new_pane_cwd(cx);
-        self.new_tab_of(PaneKindChoice::Omp, cwd, window, cx);
     }
 
     /// ⌘T: a new tab in the focused pane's directory.
@@ -1057,23 +919,10 @@ impl Workspace {
                     pane.title = (!title.is_empty()).then(|| title.clone());
                 }
             }
-            // A shell that exits takes its pane with it, as in any terminal multiplexer. omp's terminal UI that
-            // fails stays on screen, so its error can be read.
-            TerminalViewEvent::Exited(code) => {
-                let failed_omp = self.tabs[index]
-                    .panes
-                    .get(&pane_id)
-                    .is_some_and(|pane| pane.runs_omp)
-                    && *code != Some(0);
-                if failed_omp {
-                    let code = code.map_or_else(|| "a signal".to_owned(), |c| c.to_string());
-                    let close = key_chord(&ClosePane, cx)
-                        .map_or_else(String::new, |keys| format!(" with {keys}"));
-                    self.error(format!("omp exited ({code}); close the pane{close}"), cx);
-                } else {
-                    self.close_pane_in(pane_id, window, cx);
-                    return;
-                }
+            // A shell that exits takes its pane with it, as in any terminal multiplexer.
+            TerminalViewEvent::Exited(_) => {
+                self.close_pane_in(pane_id, window, cx);
+                return;
             }
             TerminalViewEvent::Focused => {
                 let tab = &mut self.tabs[index];
@@ -1256,32 +1105,14 @@ impl Workspace {
 
     /// The commands the palette offers, in the order it lists them.
     fn palette_commands(&self) -> Vec<PaletteCommand> {
-        const OMP: &[&str] = &["agent", "ai", "omp", "oh-my-pi", "split"];
-        let mut commands = vec![
+        vec![
             PaletteCommand::new(NewTab, "New tab", &["shell", "terminal"]),
-            PaletteCommand::new(NewOmpSplit, "New omp agent beside this pane", OMP),
-            PaletteCommand::new(NewOmpSplitDown, "New omp agent below this pane", OMP),
-            PaletteCommand::new(
-                NewOmpTerminalSplit,
-                "New omp agent in its terminal UI beside this pane",
-                &["agent", "ai", "omp", "oh-my-pi", "tui", "terminal"],
-            ),
-            PaletteCommand::new(
-                SwitchOmpView,
-                "Switch omp between native view and terminal UI",
-                &["agent", "omp", "tui", "terminal", "native"],
-            ),
             PaletteCommand::new(
                 FocusAddress,
                 "Go to address bar",
                 &["browser", "url", "web"],
             ),
             PaletteCommand::new(ReloadPage, "Reload page", &["browser", "refresh"]),
-            PaletteCommand::new(
-                NewOmpTab,
-                "New omp agent tab",
-                &["agent", "ai", "omp", "oh-my-pi"],
-            ),
             PaletteCommand::new(
                 NewBrowserSplit,
                 "New browser beside this pane",
@@ -1318,23 +1149,8 @@ impl Workspace {
                 },
                 &["blur", "transparent", "vibrancy", "appearance"],
             ),
-        ];
-        if let Some(choice) = self.prefs.typed_omp {
-            commands.push(PaletteCommand::new(
-                AskAgainTypedOmp,
-                match choice {
-                    crate::omp_choice::TypedOmp::Native => {
-                        "Ask again where omp typed in a shell opens (now: native view)"
-                    }
-                    crate::omp_choice::TypedOmp::Terminal => {
-                        "Ask again where omp typed in a shell opens (now: terminal UI)"
-                    }
-                },
-                &["omp", "native", "terminal", "remember", "choice", "reset"],
-            ));
-        }
-        commands.push(PaletteCommand::new(Quit, "Quit xctx", &["exit"]));
-        commands
+            PaletteCommand::new(Quit, "Quit xctx", &["exit"]),
+        ]
     }
 
     /// Everything the palette offers: the commands with the keys bound to them, and every tab.
@@ -1671,41 +1487,13 @@ impl Workspace {
                             .pl(Theme::SPACE_2)
                             .pt(Theme::SPACE_1)
                             .child(view.clone().cached(StyleRefinement::default().size_full()));
-                        let view = PaneView::new(id, pane_title(pane), content);
-                        if pane.shows_omp_terminal() {
-                            view.kind(PaneKind::Agent)
-                                .accessories(self.omp_switch_button(
-                                    id,
-                                    IconName::Writer,
-                                    "Native view",
-                                    "Open this session in xctx's native omp view",
-                                    cx,
-                                ))
-                        } else {
-                            view.kind(PaneKind::Shell)
-                        }
-                    }
-                    PaneBody::Omp(omp) => {
-                        PaneView::new(id, pane_title(pane), self.render_omp(omp, cx))
-                            .kind(PaneKind::Agent)
-                            .accessories(self.omp_switch_button(
-                                id,
-                                IconName::Terminal,
-                                "Terminal UI",
-                                "Open this session in omp's own terminal UI",
-                                cx,
-                            ))
+                        PaneView::new(id, pane_title(pane), content).kind(PaneKind::Shell)
                     }
                     PaneBody::Browser(browser) => PaneView::new(
                         id,
                         pane_title(pane),
                         // The page draws over everything, so it stays hidden while the palette is open.
-                        self.render_browser(
-                            browser,
-                            !self.palette_open && !self.omp_choice_open(),
-                            window,
-                            cx,
-                        ),
+                        self.render_browser(browser, !self.palette_open, window, cx),
                     )
                     .kind(PaneKind::Browser)
                     .icon(IconName::Globe)
@@ -1786,25 +1574,6 @@ impl Workspace {
                 )
                 .into_any_element()
         }
-    }
-
-    /// The header button of an omp pane that moves its session between the native view and omp's terminal UI.
-    fn omp_switch_button(
-        &self,
-        pane: PaneId,
-        icon: IconName,
-        label: &'static str,
-        tooltip: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(("omp-switch", pane.0), label)
-            .icon(icon)
-            .variant(ButtonVariant::Ghost)
-            .size(ButtonSize::Compact)
-            .tooltip(tooltip)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.switch_omp_view(pane, window, cx)),
-            )
     }
 
     /// The message showing, as a pill floating over the bottom-right of the panes; errors stay until dismissed.
@@ -1992,25 +1761,9 @@ impl Render for Workspace {
             .on_action(listen!(cx, FocusAddress, |this, window, cx| this
                 .focus_focused_address(window, cx)))
             .on_action(listen!(cx, ReloadPage, |this, _w, cx| this.reload_focused_page(cx)))
-            .on_action(listen!(cx, NewOmpTerminalSplit, |this, window, cx| this
-                .split_with(
-                    PaneKindChoice::OmpTerminal,
-                    SplitAxis::Horizontal,
-                    window,
-                    cx
-                )))
             .on_action(listen!(cx, NewBrowserSplit, |this, window, cx| this
                 .split_with(
                     PaneKindChoice::Browser(None),
-                    SplitAxis::Horizontal,
-                    window,
-                    cx
-                )))
-            .on_action(listen!(cx, NewOmpTab, |this, window, cx| this
-                .new_omp_tab(window, cx)))
-            .on_action(listen!(cx, NewOmpSplit, |this, window, cx| this
-                .split_with(
-                    PaneKindChoice::Omp,
                     SplitAxis::Horizontal,
                     window,
                     cx
@@ -2089,17 +1842,8 @@ impl Render for Workspace {
                 .toggle_palette(window, cx)))
             .on_action(listen!(cx, ToggleTranslucency, |this, window, cx| this
                 .toggle_translucency(window, cx)))
-            .on_action(listen!(cx, NewOmpSplitDown, |this, window, cx| this
-                .split_with(PaneKindChoice::Omp, SplitAxis::Vertical, window, cx)))
-            .on_action(listen!(cx, SwitchOmpView, |this, window, cx| {
-                if let Some(pane) = this.active_tab().map(|tab| tab.tree.focused()) {
-                    this.switch_omp_view(pane, window, cx);
-                }
-            }))
             .on_action(listen!(cx, NewBrowserTab, |this, window, cx| this
                 .new_tab_of(PaneKindChoice::Browser(None), None, window, cx)))
-            .on_action(listen!(cx, AskAgainTypedOmp, |this, _w, cx| this
-                .forget_typed_omp(cx)))
             .relative()
             .flex()
             .flex_col()
@@ -2111,7 +1855,6 @@ impl Render for Workspace {
             // Edge to edge: the panes take everything under the tab row.
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_banner(cx))
-            .children(self.render_omp_choice(cx))
             .child(self.palette.clone())
             // Last, so it runs after every browser pane placed its page this frame: hide the pages none placed.
             .child(self.browser_frame_end())

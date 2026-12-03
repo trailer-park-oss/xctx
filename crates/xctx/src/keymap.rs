@@ -16,12 +16,6 @@ actions!(
         CloseWindow,
         /// Open a new tab with a shell.
         NewTab,
-        /// Open a new tab with an omp agent.
-        NewOmpTab,
-        /// Split the focused pane side by side, with a new omp agent.
-        NewOmpSplit,
-        /// Split the focused pane side by side, with omp's own terminal UI.
-        NewOmpTerminalSplit,
         /// Edit the focused browser's address.
         FocusAddress,
         /// Reload the focused browser's page.
@@ -64,15 +58,8 @@ actions!(
         TogglePalette,
         /// Make the window translucent (the blurred desktop shows through), or opaque.
         ToggleTranslucency,
-        /// Split the focused pane top and bottom, with a new omp agent (no key; in the command palette).
-        NewOmpSplitDown,
-        /// Move the focused omp pane between the native view and omp's terminal UI (no key; in the command
-        /// palette).
-        SwitchOmpView,
         /// Open a new tab with a browser (no key; in the command palette).
         NewBrowserTab,
-        /// Forget where omp typed in a shell opens, so xctx asks again (no key; in the command palette).
-        AskAgainTypedOmp,
     ]
 );
 
@@ -94,10 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", ClosePane, ws),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
         KeyBinding::new("cmd-t", NewTab, ws),
-        KeyBinding::new("cmd-shift-t", NewOmpTab, ws),
-        KeyBinding::new("cmd-e", NewOmpSplit, ws),
         KeyBinding::new("cmd-shift-b", NewBrowserSplit, ws),
-        KeyBinding::new("cmd-shift-e", NewOmpTerminalSplit, ws),
         KeyBinding::new("cmd-l", FocusAddress, ws),
         KeyBinding::new("cmd-r", ReloadPage, ws),
         KeyBinding::new("cmd-alt-w", CloseTab, ws),

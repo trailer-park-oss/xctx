@@ -143,7 +143,6 @@ fn frame_step(last: Option<Instant>, now: Instant) -> f32 {
 /// The icon a pane header shows for `kind` when its [`PaneView::icon`] is not set.
 pub fn pane_kind_icon(kind: PaneKind) -> IconName {
     match kind {
-        PaneKind::Agent => IconName::Writer,
         PaneKind::Shell => IconName::Terminal,
         PaneKind::Browser => IconName::Globe,
     }
@@ -1730,7 +1729,6 @@ mod tests {
 
     #[test]
     fn kind_icons() {
-        assert_eq!(pane_kind_icon(PaneKind::Agent), IconName::Writer);
         assert_eq!(pane_kind_icon(PaneKind::Shell), IconName::Terminal);
         assert_eq!(pane_kind_icon(PaneKind::Browser), IconName::Globe);
     }

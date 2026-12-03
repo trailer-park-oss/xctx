@@ -13,12 +13,10 @@
 //!   them unconditionally; only hand-stepped springs ([`settle_toward`]) need the flag.
 //! - One-shot animations end and stop requesting frames; ambient loops run only while
 //!   [`ambient_enabled`] is true.
-//! - Animate through small isolated elements (`with_animation`, `with_spring`, [`crate::Spinner`]),
+//! - Animate through small isolated elements (`with_animation`, `with_spring`),
 //!   never by notifying large views every frame.
 
 use std::time::Duration;
-
-use std::f32::consts::TAU;
 
 use gpui::{Animation, App, Context, Pixels, Subscription, Window, px, sampled_easing};
 
@@ -35,8 +33,6 @@ pub const STANDARD: Duration = Duration::from_millis(220);
 pub const OVERLAY_DURATION: Duration = STANDARD;
 /// Maximum duration of any timed transition (big moves, hero reveals): 500ms. [`enter_animation`] keeps to it.
 pub const MAX_DURATION: Duration = Duration::from_millis(500);
-/// Full revolution period for [`crate::Spinner`]: 900ms.
-pub const SPINNER_PERIOD: Duration = Duration::from_millis(900);
 
 /// Default slide offset (in pixels) when an overlay or toast enters.
 pub const OVERLAY_OFFSET_PX: f32 = 12.0;
@@ -59,7 +55,7 @@ pub struct MotionSettings;
 
 impl MotionSettings {
     /// Whether reduced motion is on: transitions snap to their final state and ambient loops (such as
-    /// [`crate::Spinner`]) render statically with no scheduled frames.
+    /// the loading sweep) render statically with no scheduled frames.
     pub fn is_reduced(cx: &App) -> bool {
         cx.reduce_motion()
     }
@@ -147,20 +143,6 @@ pub fn enter_animation(duration: Duration) -> Animation {
         .with_easing(ease_out_quint)
 }
 
-/// Smooth attention pulse over one cycle: `0.0` at `t = 0`, `1.0` at `t = 0.5`, back to `0.0`.
-/// Use as an opacity weight for a repeating animation (e.g. the needs-you pulse).
-pub fn pulse(t: f32) -> f32 {
-    if !t.is_finite() {
-        return 0.0;
-    }
-    0.5 - 0.5 * (t.rem_euclid(1.0) * TAU).cos()
-}
-
-/// [`pulse`] mapped into `min..=max`, e.g. `pulse_between(t, 0.55, 1.0)` for a gentle glow.
-pub fn pulse_between(t: f32, min: f32, max: f32) -> f32 {
-    min + (max - min) * pulse(t)
-}
-
 /// Exponential ease-out: an almost instant start and a very long soft tail. Good for large
 /// moves (panels, hero reveals). Input is clamped to `0.0..=1.0`.
 pub fn ease_out_expo(t: f32) -> f32 {
@@ -175,18 +157,6 @@ pub fn ease_out_expo(t: f32) -> f32 {
     }
 }
 
-/// Ease-out with overshoot (peaks about 10% past `1.0`, then settles at `1.0`). The result
-/// leaves `0.0..=1.0`, so pair it with [`lerp_unclamped`] or [`offset_px`]. Input is clamped.
-pub fn ease_out_back(t: f32) -> f32 {
-    const C1: f32 = 1.70158;
-    const C3: f32 = C1 + 1.0;
-    if !t.is_finite() {
-        return 1.0;
-    }
-    let u = t.clamp(0.0, 1.0) - 1.0;
-    1.0 + C3 * u * u * u + C1 * u * u
-}
-
 /// A one-shot [`Animation`] that plays a spring from `0` to `1` from rest and runs exactly until
 /// the spring settles. Its eased value overshoots `1.0` for under-damped configs, so map it
 /// with [`lerp_unclamped`]. Retargeting restarts it: for interruptible values (hover, layout,
@@ -197,7 +167,7 @@ pub fn spring_animation(config: SpringConfig) -> Animation {
     Animation::new(duration).with_easing(easing)
 }
 
-/// Whether decorative looping motion (spinner, shimmer, pulse, drift) may run right now: false
+/// Whether decorative looping motion (the loading sweep) may run right now: false
 /// under reduced motion or while the window is inactive. Ambient views must render a static
 /// frame and request no animation frame when this is false.
 pub fn ambient_enabled(window: &Window, cx: &App) -> bool {
@@ -233,31 +203,6 @@ pub fn sweep(t: f32, margin: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pulse_is_a_smooth_closed_cycle() {
-        assert!(pulse(0.0).abs() < 1e-6);
-        assert!((pulse(0.5) - 1.0).abs() < 1e-6);
-        assert!((pulse(1.0)).abs() < 1e-5);
-        assert!((pulse(0.25) - 0.5).abs() < 1e-5);
-        assert_eq!(pulse(f32::NAN), 0.0);
-        assert!((pulse_between(0.5, 0.5, 1.0) - 1.0).abs() < 1e-6);
-        assert!((pulse_between(0.0, 0.5, 1.0) - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn expo_and_back_easings() {
-        assert_eq!(ease_out_expo(0.0), 0.0);
-        assert_eq!(ease_out_expo(1.0), 1.0);
-        assert_eq!(ease_out_expo(f32::NAN), 1.0);
-        assert!(ease_out_expo(0.3) > ease_out_quint(0.3) - 0.2);
-        assert!(ease_out_back(0.0).abs() < 1e-6);
-        assert!((ease_out_back(1.0) - 1.0).abs() < 1e-6);
-        let peak = (1..100)
-            .map(|i| ease_out_back(i as f32 / 100.0))
-            .fold(0.0, f32::max);
-        assert!(peak > 1.05 && peak < 1.15);
-    }
 
     #[test]
     fn spring_presets_behave_and_settle() {
