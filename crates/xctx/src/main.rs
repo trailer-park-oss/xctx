@@ -25,6 +25,7 @@ fn main() {
             cx.set_global(Theme::dark());
             init_kit(cx);
             bind_keys(cx);
+            xctx_term_view::bind_keys(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus(vec![Menu::new(xctx_core::APP_NAME).items([
                 MenuItem::os_submenu("Services", SystemMenuType::Services),

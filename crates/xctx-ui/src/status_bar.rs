@@ -23,6 +23,8 @@ pub struct StatusBanner {
     pub kind: BannerKind,
     /// The message.
     pub message: SharedString,
+    /// The label of a button that acts on the message; a banner with one stays until it is dismissed.
+    pub action: Option<SharedString>,
 }
 
 impl StatusBanner {
@@ -34,6 +36,15 @@ impl StatusBanner {
         Self {
             kind: BannerKind::Info,
             message: message.into(),
+            action: None,
+        }
+    }
+
+    /// An info message with a button labelled `action`.
+    pub fn offer(message: impl Into<SharedString>, action: impl Into<SharedString>) -> Self {
+        Self {
+            action: Some(action.into()),
+            ..Self::info(message)
         }
     }
 
@@ -42,15 +53,16 @@ impl StatusBanner {
         Self {
             kind: BannerKind::Error,
             message: message.into(),
+            action: None,
         }
     }
 
     /// How long after showing it the app should clear this banner: [`StatusBanner::INFO_TIMEOUT`] for info,
-    /// `None` for errors, which stay until the user dismisses them.
+    /// `None` for errors and for messages with a button, which stay until the user dismisses them.
     pub fn auto_clear_after(&self) -> Option<Duration> {
         match self.kind {
-            BannerKind::Info => Some(Self::INFO_TIMEOUT),
-            BannerKind::Error => None,
+            BannerKind::Info if self.action.is_none() => Some(Self::INFO_TIMEOUT),
+            _ => None,
         }
     }
 }
@@ -73,5 +85,9 @@ mod tests {
         );
         assert_eq!(StatusBanner::error("push failed").auto_clear_after(), None);
         assert_eq!(StatusBanner::error("x").kind, BannerKind::Error);
+        assert_eq!(
+            StatusBanner::offer("set up?", "Set up").auto_clear_after(),
+            None
+        );
     }
 }

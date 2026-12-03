@@ -194,6 +194,38 @@ fn io_error(path: &Path, source: std::io::Error) -> Error {
     }
 }
 
+/// Homebrew's `brew`, where it installs on Apple silicon and on Intel Macs.
+const BREW_PATHS: [&str; 2] = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// The Homebrew program, if it is installed.
+pub fn brew_path() -> Option<PathBuf> {
+    BREW_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
+/// Whether `bundled/Brewfile` lists anything that is not installed, or Homebrew itself is missing (`brew` is
+/// `None`). This runs `brew bundle check`, which can take a few seconds.
+pub fn tools_missing(brew: Option<&Path>, bundled: &Path) -> bool {
+    let brewfile = bundled.join("Brewfile");
+    if !brewfile.is_file() {
+        return false;
+    }
+    let Some(brew) = brew else {
+        return true;
+    };
+    !std::process::Command::new(brew)
+        .args(["bundle", "check", "--file"])
+        .arg(&brewfile)
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_ANALYTICS", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn read_config(path: &Path) -> Result<Config, Error> {
     let text = fs::read_to_string(path).map_err(|source| Error::Io {
         path: path.to_owned(),
@@ -396,7 +428,7 @@ mod tests {
                 "-i",
                 "-c",
                 "print -r -- suggest=${+functions[_zsh_autosuggest_start]} highlight=$ZSH_HIGHLIGHT_VERSION \
-                 p10k=${+functions[p10k]} colour=$CLICOLOR",
+                 colour=$CLICOLOR strategy=${ZSH_AUTOSUGGEST_STRATEGY[*]}",
             ])
             .env("HOME", home.path())
             .env("ZDOTDIR", &zdotdir)
@@ -404,7 +436,7 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
-            text.contains("suggest=1 highlight=0.8.0 p10k=1 colour=1"),
+            text.contains("suggest=1 highlight=0.8.0 colour=1 strategy=history completion"),
             "{text}"
         );
     }
@@ -426,6 +458,8 @@ mod tests {
             ("kubecolor", "true"),
             ("delta", "true"),
             ("lazygit", "true"),
+            ("starship", "echo STARSHIP_LOADED=yes"),
+            ("mise", "echo MISE_LOADED=yes"),
         ] {
             let path = bin.path().join(name);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -436,7 +470,7 @@ mod tests {
             .args([
                 "-i",
                 "-c",
-                "print -r -- $FZF_LOADED $ZOXIDE_LOADED ${aliases[cat]} ${aliases[kubectl]} $_ZO_DATA_DIR ${aliases[lg]} $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0",
+                "print -r -- $FZF_LOADED $ZOXIDE_LOADED ${aliases[cat]} ${aliases[kubectl]} $_ZO_DATA_DIR ${aliases[lg]} $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $STARSHIP_LOADED $MISE_LOADED",
             ])
             .env("HOME", home.path())
             .env("ZDOTDIR", &zdotdir)
@@ -447,7 +481,7 @@ mod tests {
         let zoxide = zdotdir.join("zoxide");
         assert!(
             text.contains(&format!(
-                "yes yes bat --paging=never kubecolor {} lazygit core.pager=delta",
+                "yes yes bat --paging=never kubecolor {} lazygit core.pager=delta yes yes",
                 zoxide.display()
             )),
             "{text}"
@@ -562,5 +596,56 @@ mod tests {
         let bundled = tempfile::tempdir().unwrap();
         install_skills(bundled.path(), home.path()).unwrap();
         assert!(!home.path().join(".claude/skills").exists());
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        write(&path, &format!("#!/bin/sh\n{body}\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn tools_are_missing_without_homebrew_or_when_the_check_fails() {
+        let bundled = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let ok = script(bin.path(), "brew-ok", "exit 0");
+        let failing = script(bin.path(), "brew-missing-tools", "exit 1");
+        // No Brewfile, nothing to install.
+        assert!(!tools_missing(None, bundled.path()));
+        write(&bundled.path().join("Brewfile"), "brew \"jq\"\n");
+        assert!(tools_missing(None, bundled.path()));
+        assert!(!tools_missing(Some(&ok), bundled.path()));
+        assert!(tools_missing(Some(&failing), bundled.path()));
+    }
+
+    #[test]
+    fn the_setup_script_runs_brew_bundle_on_the_bundled_brewfile() {
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shell");
+        let setup = shipped.join("bin/xctx-setup");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg(&setup)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let bin = tempfile::tempdir().unwrap();
+        let log = bin.path().join("log");
+        script(
+            bin.path(),
+            "brew",
+            &format!("echo \"$@\" >> '{}'", log.display()),
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg(&setup)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let called = fs::read_to_string(&log).unwrap();
+        assert!(called.contains("bundle --file="), "{called}");
+        assert!(called.trim().ends_with("Brewfile"), "{called}");
     }
 }

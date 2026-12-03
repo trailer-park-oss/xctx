@@ -8,11 +8,11 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent,
-    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    Rgba, ScrollDelta, ScrollEvent, ShapedLine, StrikethroughStyle, Subscription, Task, TextAlign,
-    TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, fill, outline, point,
-    prelude::*, px, size,
+    ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla, KeyBinding, KeyDownEvent,
+    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point,
+    Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, StrikethroughStyle, Subscription, Task,
+    TextAlign, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, fill, outline,
+    point, prelude::*, px, size,
 };
 use xctx_term::input::{
     self, MouseButton as TermMouseButton, MouseEvent as TermMouseEvent, MouseEventKind,
@@ -67,6 +67,21 @@ const CURSOR_LINE_WIDTH: Pixels = px(2.0);
 const THUMB_WIDTH: Pixels = px(4.0);
 const THUMB_INSET: Pixels = px(2.0);
 const THUMB_MIN_HEIGHT: Pixels = px(16.0);
+
+/// The key context of a focused terminal view.
+const KEY_CONTEXT: &str = "Terminal";
+
+/// Registers the key bindings the terminal view needs; call it once at startup, after any window-level bindings.
+///
+/// Tab and Shift-Tab are bound to nothing in the terminal's key context. A window-level binding for them, such as
+/// the focus movement gpui-component's root adds, would otherwise take the key before the terminal sees it, and
+/// the shell would never get the Tab it completes on.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", NoAction, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", NoAction, Some(KEY_CONTEXT)),
+    ]);
+}
 
 /// A terminal pane: draws an [`xctx_term::TerminalSession`] and sends it keys, mouse, paste,
 /// focus changes and resizes.
@@ -1169,7 +1184,7 @@ impl Render for TerminalView {
         let pill_fg = self.theme.foreground;
         div()
             .track_focus(&self.focus_handle)
-            .key_context("Terminal")
+            .key_context(KEY_CONTEXT)
             .size_full()
             .relative()
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1363,5 +1378,70 @@ mod tests {
         assert_eq!(macos_alt_word_bytes("left"), Some(&b"\x1bb"[..]));
         assert_eq!(macos_alt_word_bytes("right"), Some(&b"\x1bf"[..]));
         assert_eq!(macos_alt_word_bytes("delete"), Some(&b"\x1bd"[..]));
+    }
+
+    gpui::actions!(
+        test_root,
+        [
+            /// Stands in for the window root's focus-moving Tab action.
+            RootTab
+        ]
+    );
+
+    /// Hosts a terminal view as the root of a test window.
+    struct Host(Entity<TerminalView>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            // "Root" is the context gpui-component's window root binds Tab in, and the root handles the action,
+            // which ends the key there.
+            gpui::div()
+                .key_context("Root")
+                .on_action(|_: &RootTab, _, _| {})
+                .size_full()
+                .child(self.0.clone())
+        }
+    }
+
+    /// Keys typed into a focused view reach the program as the bytes a terminal sends, Tab included: a shell
+    /// completes on `\t`. `cat -t` shows a tab it receives as `^I`.
+    #[gpui::test]
+    fn tab_and_typed_text_reach_the_program(cx: &mut gpui::TestAppContext) {
+        // A window-level Tab binding, like the one gpui-component's root adds, must not take Tab from the terminal.
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("tab", RootTab, Some("Root"))]);
+            bind_keys(cx);
+        });
+        // The program and the thread reading its output are real, so the test scheduler must let them run.
+        cx.executor().allow_parking();
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let config = TerminalConfig::new("/bin/cat").args(["-t"]);
+            let view = TerminalView::spawn(
+                config,
+                TerminalFont::default(),
+                TerminalTheme::default(),
+                window,
+                cx,
+            )
+            .expect("start cat");
+            let handle = view.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+            Host(view)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a tab b enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let text = host.read_with(cx, |host, cx| host.0.read(cx).session().snapshot().text());
+            if text.contains("a^Ib") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the program never received the tab; its screen was:\n{text}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

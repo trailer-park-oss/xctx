@@ -30,10 +30,10 @@ use xctx_ui::{
 use crate::browser::BrowserPane;
 use crate::keymap::{
     ActivateTab, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown, FocusLeft, FocusNext,
-    FocusPrev, FocusRight, FocusUp, NewBrowserSplit, NewBrowserTab, NewHypomnemaTab, NewTab,
-    NextTab, PrevTab, Quit, ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp, SplitDown,
-    SplitRight, TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord,
-    with_key_chord,
+    FocusPrev, FocusRight, FocusUp, InstallTools, NewBrowserSplit, NewBrowserTab, NewHypomnemaTab,
+    NewTab, NextTab, PrevTab, Quit, ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
+    SplitDown, SplitRight, TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT,
+    key_chord, with_key_chord,
 };
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
@@ -46,14 +46,18 @@ enum PaneKindChoice {
     Shell,
     /// A browser, on this page (the start page when `None`).
     Browser(Option<String>),
-    /// Hypomnema, the agent-history search, in a terminal. The pane closes when it exits.
-    Hypomnema,
+    /// A command from the app's bundled `shell/bin`, run in the login shell. The pane closes when it exits.
+    Script(&'static str),
 }
 
 /// What a Hypomnema pane runs in the login shell. If it fails, the pane stays open until Enter so the error can
 /// be read; the shell closes the pane when it exits.
 const HYPOMNEMA_COMMAND: &str =
     "hypomnema || { printf '\\nhypomnema exited with an error; press Enter to close.'; read _; }";
+
+/// The script that installs Homebrew, if it is missing, and the tools in the bundled Brewfile. It waits for
+/// Enter itself before it exits.
+const SETUP_COMMAND: &str = "xctx-setup";
 
 /// How far one resize key press moves a divider, as a fraction of its split.
 const RESIZE_STEP: f32 = 0.05;
@@ -311,6 +315,7 @@ impl Workspace {
         {
             workspace.error(format!("agent skills: {e}"), cx);
         }
+        workspace.offer_tools(cx);
         workspace.new_tab_in(home_dir(), window, cx);
         workspace
     }
@@ -396,15 +401,57 @@ impl Workspace {
         config
     }
 
-    /// Start Hypomnema as pane `pane`; see [`HYPOMNEMA_COMMAND`]. Shows the error and returns `None` when it cannot
-    /// start.
-    fn spawn_hypomnema(
+    /// Open a tab that installs Homebrew, if it is missing, and the recommended tools.
+    fn install_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_banner(cx);
+        self.new_tab_of(PaneKindChoice::Script(SETUP_COMMAND), None, window, cx);
+    }
+
+    /// Once, on the first launch where a tool in the bundled Brewfile is missing (or Homebrew is), offer to install
+    /// them. Later launches stay quiet; the command palette still has the command.
+    fn offer_tools(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(bundled)) = (self.data_dir.clone(), xctx_shell::bundled_dir()) else {
+            return;
+        };
+        let offered = dir.join("tools-offered");
+        if offered.exists() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let missing = cx
+                .background_executor()
+                .spawn(async move {
+                    xctx_shell::tools_missing(xctx_shell::brew_path().as_deref(), &bundled)
+                })
+                .await;
+            if !missing {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = xctx_core::store::write_atomic(&offered, b"");
+                this.set_banner(
+                    StatusBanner::offer(
+                        "Some recommended terminal tools are not installed.",
+                        "Install",
+                    ),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    /// Start `command` (see [`PaneKindChoice::Script`]) as pane `pane`. Shows the error and returns `None` when it
+    /// cannot start.
+    fn spawn_script(
         &mut self,
         pane: PaneId,
+        command: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
-        let config = self.shell_config(cx).args(["-l", "-c", HYPOMNEMA_COMMAND]);
+        let config = self.shell_config(cx).args(["-l", "-c", command]);
         self.spawn_terminal(pane, config, None, window, cx)
     }
 
@@ -502,7 +549,7 @@ impl Workspace {
         match kind {
             PaneKindChoice::Shell => self.spawn_pane(pane, cwd, window, cx),
             PaneKindChoice::Browser(url) => self.spawn_browser(pane, url, window, cx),
-            PaneKindChoice::Hypomnema => self.spawn_hypomnema(pane, window, cx),
+            PaneKindChoice::Script(command) => self.spawn_script(pane, command, window, cx),
         }
     }
 
@@ -1179,6 +1226,19 @@ impl Workspace {
                     "agent",
                 ],
             ),
+            PaletteCommand::new(
+                InstallTools,
+                "Install recommended tools (Homebrew)",
+                &[
+                    "brew",
+                    "homebrew",
+                    "setup",
+                    "zoxide",
+                    "fzf",
+                    "starship",
+                    "dependencies",
+                ],
+            ),
             PaletteCommand::new(CloseTab, "Close tab", &[]),
             PaletteCommand::new(NextTab, "Next tab", &[]),
             PaletteCommand::new(PrevTab, "Previous tab", &[]),
@@ -1670,6 +1730,12 @@ impl Workspace {
                 .color(colors.fg),
             )
             .child(div().min_w_0().truncate().child(banner.message))
+            .children(banner.action.map(|label| {
+                Button::new("banner-action", label)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Compact)
+                    .on_click(cx.listener(|this, _, window, cx| this.install_tools(window, cx)))
+            }))
             .child(
                 Button::new("banner-dismiss", "")
                     .icon(IconName::Close)
@@ -1901,7 +1967,14 @@ impl Render for Workspace {
             .on_action(listen!(cx, NewBrowserTab, |this, window, cx| this
                 .new_tab_of(PaneKindChoice::Browser(None), None, window, cx)))
             .on_action(listen!(cx, NewHypomnemaTab, |this, window, cx| this
-                .new_tab_of(PaneKindChoice::Hypomnema, None, window, cx)))
+                .new_tab_of(
+                    PaneKindChoice::Script(HYPOMNEMA_COMMAND),
+                    None,
+                    window,
+                    cx
+                )))
+            .on_action(listen!(cx, InstallTools, |this, window, cx| this
+                .install_tools(window, cx)))
             .relative()
             .flex()
             .flex_col()

@@ -62,6 +62,9 @@ actions!(
         NewBrowserTab,
         /// Open a new tab running Hypomnema, the agent-history search (no key; in the command palette).
         NewHypomnemaTab,
+        /// Open a new tab that installs Homebrew, if missing, and the recommended tools (no key; in the command
+        /// palette).
+        InstallTools,
     ]
 );
 

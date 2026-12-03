@@ -1,6 +1,9 @@
 # xctx's command-line tool setup. Each line only does something when its program is installed, so a Mac without
 # a tool is unaffected. `shell/Brewfile` lists the tools; install them with `brew bundle --file=Brewfile`.
 
+# mise: puts the node, rust and other versions a project pins on the PATH, which the prompt then shows.
+(( $+commands[mise] )) && eval "$(mise activate zsh)"
+
 # fzf: Ctrl-T (files), Ctrl-R (history), Alt-C (directories). Files come from fd when it is installed.
 if (( $+commands[fzf] )); then
   () {

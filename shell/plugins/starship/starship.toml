@@ -1,0 +1,31 @@
+# xctx's prompt, for Starship (https://starship.rs). Colours are the terminal's own, so they follow its theme.
+# Icons need a Nerd Font.
+add_newline = false
+format = """
+[╭](bright-black) $nodejs$rust$directory$git_branch$git_status
+[╰─](bright-black)$character"""
+
+[character]
+success_symbol = "[❯](bold green)"
+error_symbol = "[❯](bold red)"
+
+[nodejs]
+format = "[ $version](green) "
+version_format = "${raw}"
+
+[rust]
+format = "[via](dimmed white) [ $version](green) "
+version_format = "${raw}"
+
+[directory]
+format = "[ $path](cyan)[$read_only]($read_only_style) "
+truncation_length = 0
+truncate_to_repo = false
+
+[git_branch]
+format = "[$symbol$branch(:$remote_branch)]($style) "
+style = "purple"
+
+[git_status]
+format = "([$all_status$ahead_behind]($style) )"
+style = "yellow"
