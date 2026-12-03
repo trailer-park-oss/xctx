@@ -648,4 +648,30 @@ mod tests {
         assert!(called.contains("bundle --file="), "{called}");
         assert!(called.trim().ends_with("Brewfile"), "{called}");
     }
+
+    #[test]
+    fn the_bundled_tools_manifest_is_well_formed() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shell/tools.txt");
+        let manifest = fs::read_to_string(path).unwrap();
+        let rows: Vec<Vec<&str>> = manifest
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert!(!rows.is_empty());
+        let mut names = std::collections::HashSet::new();
+        for row in rows {
+            // name, archive URL, SHA-256, program path, and optionally a licence URL.
+            assert!((4..=5).contains(&row.len()), "{row:?}");
+            assert!(names.insert(row[0]), "{} is listed twice", row[0]);
+            assert!(row[1].starts_with("https://"), "{row:?}");
+            assert!(
+                row[2].len() == 64 && row[2].chars().all(|c| c.is_ascii_hexdigit()),
+                "{row:?}"
+            );
+            if let Some(licence) = row.get(4) {
+                assert!(licence.starts_with("https://"), "{row:?}");
+            }
+        }
+    }
 }

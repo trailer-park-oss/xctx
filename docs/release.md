@@ -78,3 +78,15 @@ the `NOTARY_PASSWORD` GitHub secret (used by the workflow). To replace it, for e
    xcrun notarytool history --keychain-profile xctx-notary
    gh workflow run release.yml -R trailer-park-oss/xctx
    ```
+
+## Bundled command-line tools
+
+`xctx.app` carries fzf, starship, zoxide, lsd, bat, delta and lazygit (Apple silicon builds), so the terminal setup
+works on a Mac with no Homebrew. They are listed with pinned URLs and SHA-256 hashes in `shell/tools.txt`;
+`mise run tools` downloads them into `shell/bin` (git ignores them), with their licences in `shell/licenses`, and
+`mise run bundle` runs it first. The bundle step signs each program with the same identity and hardened runtime as
+the app, which notarization requires.
+
+To update a tool, change its URL and hash in `shell/tools.txt`; GitHub shows each release asset's SHA-256. Only
+permissively licensed tools belong there (no GPL).
+

@@ -4,3 +4,7 @@ xctx.dmg
 .DS_Store
 release.sh
 __pycache__/
+shell/bin/*
+!shell/bin/hypomnema
+!shell/bin/xctx-setup
+shell/licenses/

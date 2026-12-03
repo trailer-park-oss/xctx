@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 #MISE description="Assemble release build into xctx.app bundle"
-#MISE depends=["build"]
+#MISE depends=["build", "tools"]
 set -eu
 
 APP="xctx.app"
@@ -36,6 +36,17 @@ EOF
 # XCTX_SIGN_IDENTITY names the signing identity (a "Developer ID Application: ..." name or SHA-1 from
 # `security find-identity -v -p codesigning`). Unset, the app is signed ad hoc, which only runs on this Mac.
 IDENTITY="${XCTX_SIGN_IDENTITY:--}"
+
+# The bundled command-line tools are programs of their own, so each is signed the same way as the app.
+for tool in "$APP"/Contents/Resources/shell/bin/*; do
+    [ -f "$tool" ] && file "$tool" | grep -q "Mach-O" || continue
+    if [ "$IDENTITY" = "-" ]; then
+        codesign --force --sign - "$tool" >/dev/null 2>&1 || true
+    else
+        codesign --force --options runtime --timestamp --sign "$IDENTITY" "$tool"
+    fi
+done
+
 if [ "$IDENTITY" = "-" ]; then
     codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 else
