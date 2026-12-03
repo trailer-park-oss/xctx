@@ -6,6 +6,7 @@
 plugins:
   - name: xctx-defaults        # coloured ls, tab-completion menu
   - name: xctx-tools           # fzf, zoxide, bat, kubecolor, when installed
+  - name: xctx-complete        # Tab lists folders and files in the app's own popup
   - name: starship             # the prompt: node and rust versions, directory, git branch
   - name: zsh-autosuggestions  # grey suggestions from history
   - name: zsh-syntax-highlighting

@@ -4,8 +4,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use xctx_term::{
-    Color, Rgb, SelectionMode, Side, TermError, TermSize, TerminalConfig, TerminalEvent,
-    TerminalSession, ViewportPoint,
+    Color, CompletionItem, Rgb, SelectionMode, Side, TermError, TermSize, TerminalConfig,
+    TerminalEvent, TerminalSession, ViewportPoint,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -148,6 +148,43 @@ fn has_selection_and_generation_follow_selection_changes() {
     session.clear_selection();
     assert!(!session.has_selection());
     assert!(session.generation() > generation);
+}
+
+#[test]
+fn a_completion_sequence_becomes_an_event_and_never_reaches_the_screen() {
+    // The shell's private sequence: the word, then each item as kind, label and text to insert.
+    let (session, events) = spawn(sh(
+        "printf 'before\\033]7770;Do\\036d\\037Documents/\\037Documents/\\036f\\037a.txt\\037a.txt\\007after'; read x",
+    ));
+    let event = wait_for_event(&events, |event| {
+        matches!(event, TerminalEvent::Completion(_))
+    })
+    .expect("a completion event");
+    let TerminalEvent::Completion(completion) = event else {
+        unreachable!()
+    };
+    assert_eq!(completion.word, "Do");
+    assert_eq!(
+        completion.items,
+        vec![
+            CompletionItem {
+                folder: true,
+                label: "Documents/".into(),
+                insert: "Documents/".into()
+            },
+            CompletionItem {
+                folder: false,
+                label: "a.txt".into(),
+                insert: "a.txt".into()
+            },
+        ]
+    );
+    let text = wait_for_text(&session, |text| text.contains("after"));
+    assert!(text.contains("beforeafter"), "{text}");
+    assert!(
+        !text.contains("7770") && !text.contains("Documents"),
+        "{text}"
+    );
 }
 
 #[test]

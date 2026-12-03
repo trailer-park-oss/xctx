@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla, KeyBinding, KeyDownEvent,
-    ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point,
-    Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, StrikethroughStyle, Subscription, Task,
-    TextAlign, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, fill, outline,
-    point, prelude::*, px, size,
+    AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla,
+    KeyBinding, KeyDownEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NoAction, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine,
+    StrikethroughStyle, Subscription, Task, TextAlign, TextRun, TouchPhase, UnderlineStyle,
+    WeakEntity, Window, canvas, div, fill, outline, point, prelude::*, px, size,
 };
 use xctx_term::input::{
     self, MouseButton as TermMouseButton, MouseEvent as TermMouseEvent, MouseEventKind,
@@ -22,12 +22,15 @@ use xctx_term::{
     TermSize, TerminalConfig, TerminalEvent, TerminalLink, TerminalLinkKind, TerminalModes,
     TerminalSession, ViewportPoint,
 };
+use xctx_ui::motion::{OVERLAY_DURATION, enter_animation};
+use xctx_ui::{Icon, IconName, IconSize, MotionSettings, Theme, offset_px, opacity_for};
 
 use crate::grid::{
     CellMetrics, TextSegment, UnderlineKind, background_runs, scrollback_thumb, selection_ranges,
     text_segments,
 };
 use crate::keys::key_event_for_keystroke;
+use crate::popup::CompletionPopup;
 use crate::theme::{DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE, TerminalFont, TerminalTheme};
 
 /// What a [`TerminalView`] tells its parent. Subscribe with `cx.subscribe`.
@@ -121,6 +124,10 @@ pub struct TerminalView {
     hovered_link: Option<TerminalLink>,
     /// Fraction of a line scrolled but not applied yet.
     scroll_remainder: f32,
+    /// The completion list the shell offered for the word under the cursor, while it is shown.
+    completion: Option<CompletionPopup>,
+    /// Counts the popups shown, to tell one from the next.
+    completion_generation: u64,
     _event_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -242,6 +249,8 @@ impl TerminalView {
             pointer_cell: None,
             hovered_link: None,
             scroll_remainder: 0.0,
+            completion: None,
+            completion_generation: 0,
             _event_task: event_task,
             _subscriptions: subscriptions,
         }
@@ -329,7 +338,14 @@ impl TerminalView {
             TerminalEvent::ClipboardStore(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            TerminalEvent::Completion(completion) => {
+                self.completion_generation += 1;
+                self.completion =
+                    Some(CompletionPopup::new(completion, self.completion_generation));
+                cx.notify();
+            }
             TerminalEvent::Exited(status) => {
+                self.completion = None;
                 cx.emit(TerminalViewEvent::Exited(status.and_then(|s| s.code())));
                 cx.notify();
             }
@@ -343,6 +359,8 @@ impl TerminalView {
         }
         if focused {
             cx.emit(TerminalViewEvent::Focused);
+        } else if self.completion.take().is_some() {
+            cx.notify();
         }
         cx.notify();
     }
@@ -365,6 +383,9 @@ impl TerminalView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if self.completion.is_some() && self.completion_key(event, cx) {
+            return;
+        }
         let modifiers = keystroke.modifiers;
         if modifiers.platform {
             if !modifiers.control && !modifiers.alt && !modifiers.shift {
@@ -498,6 +519,49 @@ impl TerminalView {
         self.write_input(&bytes, cx);
     }
 
+    /// A key pressed while the completion popup is open. Up, Down, Tab and Shift-Tab move the highlight, Enter
+    /// accepts it and Escape closes the popup; each is handled here and returns `true`. Any other key closes the
+    /// popup and goes on to the shell as usual, so typing never gets in its way.
+    fn completion_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform;
+        let Some(popup) = self.completion.as_mut() else {
+            return false;
+        };
+        match (keystroke.key.as_str(), modifiers.shift, plain) {
+            ("down", false, true) | ("tab", false, true) => popup.move_selection(1),
+            ("up", false, true) | ("tab", true, true) => popup.move_selection(-1),
+            ("enter", false, true) => {
+                let selected = popup.selected;
+                self.accept_completion(selected, cx);
+                cx.stop_propagation();
+                return true;
+            }
+            ("escape", _, _) => self.completion = None,
+            _ => {
+                self.completion = None;
+                cx.notify();
+                return false;
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Replaces the word being completed with item `index` of the popup, by typing that into the shell, and closes
+    /// the popup.
+    fn accept_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(popup) = self.completion.take() else {
+            return;
+        };
+        if let Some(bytes) = popup.bytes_for(index) {
+            self.write_input(&bytes, cx);
+        }
+        cx.notify();
+    }
+
     fn update_hovered_link(&mut self, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
         let next = if modifiers.platform
             && !modifiers.control
@@ -541,6 +605,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
+        if self.completion.take().is_some() {
+            cx.notify();
+        }
         let Some((point, side)) = self.point_for(event.position) else {
             return;
         };
@@ -1157,6 +1224,152 @@ fn register_mouse_handlers(
     });
 }
 
+/// Height of one row of the completion popup, in pixels.
+const COMPLETION_ROW: f32 = 26.0;
+/// Height of its footer line.
+const COMPLETION_FOOTER: f32 = 22.0;
+/// Space between the popup's edge and its rows.
+const COMPLETION_PAD: f32 = 4.0;
+
+impl TerminalView {
+    /// The completion popup, under the word being completed or above it when there is no room below.
+    fn render_completion(
+        &self,
+        metrics: CellMetrics,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let popup = self.completion.as_ref()?;
+        let cursor = self.snapshot.as_ref()?.cursor;
+        let bounds = self.bounds?;
+        if !cursor.visible {
+            return None;
+        }
+        let theme = Theme::of(cx);
+        let visible = popup.visible();
+
+        let widest = popup
+            .completion
+            .items
+            .iter()
+            .map(|item| item.label.chars().count())
+            .max()
+            .unwrap_or(0);
+        let width = (widest as f32 * 7.6 + 64.0).clamp(220.0, 440.0);
+        let height =
+            visible.len() as f32 * COMPLETION_ROW + COMPLETION_FOOTER + 2.0 * COMPLETION_PAD;
+        let cell_width = f32::from(metrics.cell_width);
+        let line_height = f32::from(metrics.line_height);
+        let word_columns = popup.completion.word.chars().count();
+        let left = (cursor.col.saturating_sub(word_columns) as f32 * cell_width)
+            .min((f32::from(bounds.size.width) - width - 8.0).max(0.0));
+        let below = (cursor.row as f32 + 1.0) * line_height + 4.0;
+        let fits_below = below + height <= f32::from(bounds.size.height);
+        let top = if fits_below {
+            below
+        } else {
+            (cursor.row as f32 * line_height - height - 4.0).max(0.0)
+        };
+        let direction = if fits_below { 1.0 } else { -1.0 };
+
+        let rows = visible.map(|index| {
+            let item = &popup.completion.items[index];
+            let selected = index == popup.selected;
+            let (name, slash) = match item.label.strip_suffix('/') {
+                Some(name) if item.folder => (name.to_owned(), "/"),
+                _ => (item.label.clone(), ""),
+            };
+            let marker = if item.folder {
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Sm)
+                    .color(theme.accent)
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(4.0))
+                    .mx(px(4.0))
+                    .rounded(Theme::RADIUS_FULL)
+                    .bg(theme.text_subtle)
+                    .into_any_element()
+            };
+            div()
+                .id(("completion-row", index))
+                .flex()
+                .items_center()
+                .gap(Theme::SPACE_2)
+                .h(px(COMPLETION_ROW))
+                .px(Theme::SPACE_2)
+                .rounded(Theme::RADIUS_MD)
+                .cursor_pointer()
+                .when(selected, |row| row.bg(theme.selection))
+                .when(!selected, |row| row.hover(|row| row.bg(theme.raised)))
+                .on_click(cx.listener(move |this, _, _, cx| this.accept_completion(index, cx)))
+                .child(marker)
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .text_color(if selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(div().truncate().child(name))
+                        .child(div().flex_none().text_color(theme.text_subtle).child(slash)),
+                )
+        });
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(COMPLETION_FOOTER))
+            .px(Theme::SPACE_2)
+            .text_size(Theme::TEXT_XS)
+            .child(div().text_color(theme.meta).child(format!(
+                "{} of {}",
+                popup.selected + 1,
+                popup.len()
+            )))
+            .child(div().text_color(theme.text_subtle).child("↑↓   ⏎   esc"));
+
+        let popup_element = div()
+            .id("completion-popup")
+            .absolute()
+            .left(px(left))
+            .w(px(width))
+            .p(px(COMPLETION_PAD))
+            .flex()
+            .flex_col()
+            .rounded(Theme::RADIUS_LG)
+            .bg(theme.overlay)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow_lg()
+            .text_size(Theme::TEXT_SM)
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(rows)
+            .child(footer);
+
+        if MotionSettings::is_reduced(cx) {
+            return Some(popup_element.top(px(top)).into_any_element());
+        }
+        // Rises into place from the side it opens toward; replays only for a new popup.
+        Some(
+            popup_element
+                .with_animation(
+                    ("completion-enter", popup.generation),
+                    enter_animation(OVERLAY_DURATION),
+                    move |el, delta| {
+                        el.opacity(opacity_for(delta))
+                            .top(px(top) + offset_px(8.0, delta) * direction)
+                    },
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = cell_metrics(&self.font, window);
@@ -1205,6 +1418,7 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .children(self.render_completion(metrics, cx))
             .when(scrolled_up, |el| {
                 el.child(
                     div()
@@ -1443,5 +1657,238 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// A shell program that shows the completion popup the way the real shell's Tab does, then echoes what it is
+    /// sent. `cat -t` shows control characters as `^X`.
+    fn popup_then_echo() -> TerminalConfig {
+        let sequence = "\\033]7770;\\036d\\037Desktop/\\037Desktop/\\036d\\037Documents/\\037Documents/\\036f\\037notes.txt\\037notes.txt\\007";
+        TerminalConfig::new("/bin/sh").args(["-c", &format!("printf '{sequence}'; exec cat -t")])
+    }
+
+    fn open_view(
+        cx: &mut gpui::TestAppContext,
+        config: TerminalConfig,
+    ) -> (Entity<Host>, &mut gpui::VisualTestContext) {
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("tab", RootTab, Some("Root"))]);
+            bind_keys(cx);
+        });
+        cx.executor().allow_parking();
+        cx.add_window_view(|window, cx| {
+            let view = TerminalView::spawn(
+                config,
+                TerminalFont::default(),
+                TerminalTheme::default(),
+                window,
+                cx,
+            )
+            .expect("start the program");
+            let handle = view.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+            Host(view)
+        })
+    }
+
+    /// Runs until `done` holds, or fails with `what` after ten seconds.
+    fn wait_until(
+        cx: &mut gpui::VisualTestContext,
+        what: &str,
+        mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn labels_of(host: &Entity<Host>, cx: &mut gpui::VisualTestContext) -> Vec<String> {
+        host.read_with(cx, |host, cx| {
+            host.0
+                .read(cx)
+                .completion
+                .as_ref()
+                .map_or_else(Vec::new, |popup| {
+                    popup
+                        .completion
+                        .items
+                        .iter()
+                        .map(|item| item.label.clone())
+                        .collect()
+                })
+        })
+    }
+
+    fn popup_selected(host: &Entity<Host>, cx: &mut gpui::VisualTestContext) -> Option<usize> {
+        host.read_with(cx, |host, cx| {
+            host.0
+                .read(cx)
+                .completion
+                .as_ref()
+                .map(|popup| popup.selected)
+        })
+    }
+
+    #[gpui::test]
+    fn the_popup_opens_moves_and_inserts_the_picked_item(cx: &mut gpui::TestAppContext) {
+        let (host, cx) = open_view(cx, popup_then_echo());
+        wait_until(cx, "the popup to open", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        assert_eq!(popup_selected(&host, cx), Some(0));
+
+        cx.simulate_keystrokes("down");
+        assert_eq!(popup_selected(&host, cx), Some(1));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(popup_selected(&host, cx), Some(2));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(popup_selected(&host, cx), Some(0), "wraps around");
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(popup_selected(&host, cx), Some(2), "Shift-Tab goes back");
+        cx.simulate_keystrokes("up");
+        assert_eq!(popup_selected(&host, cx), Some(1));
+
+        // Enter inserts Documents/ (the shell would have the word replaced); a second Enter makes cat echo it.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            popup_selected(&host, cx),
+            None,
+            "accepting closes the popup"
+        );
+        cx.simulate_keystrokes("enter");
+        wait_until(cx, "the inserted text to be echoed", |cx| {
+            let text = host.read_with(cx, |host, cx| host.0.read(cx).session().snapshot().text());
+            text.matches("Documents/").count() >= 2 && !text.contains("^M")
+        });
+    }
+
+    #[gpui::test]
+    fn escape_and_other_keys_close_the_popup_and_typing_goes_on(cx: &mut gpui::TestAppContext) {
+        let (host, cx) = open_view(cx, popup_then_echo());
+        wait_until(cx, "the popup to open", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        cx.simulate_keystrokes("escape");
+        assert_eq!(popup_selected(&host, cx), None);
+        // Nothing was inserted: a line typed now is the only thing cat echoes.
+        wait_until(cx, "the program to be ready", |_| true);
+
+        let (host, cx) = open_view(cx, popup_then_echo());
+        wait_until(cx, "the popup to open", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        // A letter closes the popup and still reaches the program.
+        cx.simulate_keystrokes("x enter");
+        assert_eq!(popup_selected(&host, cx), None);
+        wait_until(cx, "the typed letter to be echoed", |cx| {
+            let text = host.read_with(cx, |host, cx| host.0.read(cx).session().snapshot().text());
+            text.matches('x').count() >= 2
+        });
+    }
+
+    /// The real shell plugin in a real zsh: Tab on `cd ` opens the popup with the folders, and picking one puts it
+    /// on the command line, quoted for the shell.
+    #[gpui::test]
+    fn tab_in_zsh_opens_the_popup_and_enter_inserts_the_folder(cx: &mut gpui::TestAppContext) {
+        if !std::path::Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let plugin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shell/plugins/xctx-complete/xctx-complete.plugin.zsh");
+        let home = std::env::temp_dir().join(format!("xctx-popup-home-{}", std::process::id()));
+        let zdotdir =
+            std::env::temp_dir().join(format!("xctx-popup-zdotdir-{}", std::process::id()));
+        for dir in [
+            "Desktop",
+            "Documents/Personal",
+            "Documents/Work/Notes",
+            "Documents/Work/Reports",
+            "Downloads",
+            "My Folder",
+            "proj",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).expect("make a folder");
+        }
+        std::fs::create_dir_all(&zdotdir).expect("make zdotdir");
+        std::fs::write(
+            zdotdir.join(".zshrc"),
+            format!(
+                "PROMPT='READY> '\nautoload -Uz compinit && compinit -u -d '{}'\nsource '{}'\n",
+                zdotdir.join(".zcompdump").display(),
+                plugin.display()
+            ),
+        )
+        .expect("write .zshrc");
+        let config = TerminalConfig::new("/bin/zsh")
+            .args(["-i"])
+            .cwd(home.clone())
+            .env("HOME", home.to_string_lossy())
+            .env("ZDOTDIR", zdotdir.to_string_lossy())
+            .env("XCTX_NATIVE_COMPLETION", "1");
+        let (host, cx) = open_view(cx, config);
+        let screen = |host: &Entity<Host>, cx: &mut gpui::VisualTestContext| {
+            host.read_with(cx, |host, cx| host.0.read(cx).session().snapshot().text())
+        };
+        wait_until(cx, "the prompt", |cx| screen(&host, cx).contains("READY>"));
+
+        cx.simulate_keystrokes("c d space tab");
+        wait_until(cx, "the popup to open", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        assert_eq!(
+            labels_of(&host, cx),
+            [
+                "Desktop/",
+                "Documents/",
+                "Downloads/",
+                "My Folder/",
+                "proj/"
+            ]
+        );
+
+        // Each level works the same: Tab opens the popup for the folder typed so far, and Enter puts the pick on
+        // the command line. First level: Documents. The folder with a space is quoted for the shell.
+        cx.simulate_keystrokes("down enter");
+        wait_until(cx, "the first folder on the command line", |cx| {
+            screen(&host, cx).contains("cd Documents/")
+        });
+        assert_eq!(popup_selected(&host, cx), None);
+
+        // Second level: Tab again lists what is inside Documents.
+        cx.simulate_keystrokes("tab");
+        wait_until(cx, "the second level", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        assert_eq!(
+            labels_of(&host, cx),
+            ["Personal/", "Work/"],
+            "the second level lists the folders inside Documents"
+        );
+        cx.simulate_keystrokes("down enter");
+        wait_until(cx, "the second folder on the command line", |cx| {
+            screen(&host, cx).contains("cd Documents/Work/")
+        });
+
+        // Third level.
+        cx.simulate_keystrokes("tab");
+        wait_until(cx, "the third level", |cx| {
+            popup_selected(&host, cx).is_some()
+        });
+        assert_eq!(labels_of(&host, cx), ["Notes/", "Reports/"]);
+        cx.simulate_keystrokes("down enter");
+        wait_until(cx, "the third folder on the command line", |cx| {
+            screen(&host, cx).contains("cd Documents/Work/Reports/")
+        });
+        assert_eq!(popup_selected(&host, cx), None);
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&zdotdir);
     }
 }

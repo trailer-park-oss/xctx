@@ -8142,6 +8142,7 @@ dependencies = [
  "futures",
  "gpui-pre",
  "xctx-term",
+ "xctx-ui",
 ]
 
 [[package]]

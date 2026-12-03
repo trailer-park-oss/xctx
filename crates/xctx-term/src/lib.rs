@@ -7,6 +7,7 @@
 //!
 //! Emulation is provided by `alacritty_terminal` (Apache-2.0).
 
+mod completion;
 mod config;
 mod emulator;
 mod error;
@@ -16,6 +17,7 @@ mod session;
 mod size;
 mod snapshot;
 
+pub use completion::{Completion, CompletionItem, PrivateOscFilter};
 pub use config::TerminalConfig;
 pub use emulator::{
     Emulator, LinkSpan, SelectionMode, Side, TerminalEvent, TerminalLink, TerminalLinkKind,

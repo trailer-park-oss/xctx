@@ -27,6 +27,15 @@ xctx ─┬─ xctx-ui ─┬─ xctx-layout
       └─ xctx-layout, xctx-core, xctx-term
 ```
 
+## The completion popup
+
+Tab in a terminal can open a popup of folders and files that the app draws itself, not the shell. The zsh plugin
+`shell/plugins/xctx-complete` finds the matches (only when `XCTX_NATIVE_COMPLETION` is set, which the app does for
+every shell it starts) and sends them in a private escape sequence, `ESC ] 7770 ; word RS items BEL`.
+`xctx-term`'s `PrivateOscFilter` takes that sequence out of the output before the emulator sees it and the session
+reports it as `TerminalEvent::Completion`. `TerminalView` shows the popup under the cursor; accepting an item types
+one DEL per character of the word, then the item's text, into the shell. No file access happens in the app.
+
 ## Tabs, panes and drag and drop
 
 A tab (`TabId`) is a `PaneTree` (`xctx-layout`) plus what runs in each pane, keyed by `PaneId`. Pane ids are unique

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::sync::FairMutex;
 use polling::{Event, Events, PollMode, Poller};
 
+use crate::completion::{Completion, PrivateOscFilter};
 use crate::config::TerminalConfig;
 use crate::emulator::{Emulator, SelectionMode, Side, TerminalEvent};
 use crate::error::TermError;
@@ -495,6 +496,9 @@ fn run_reader(
 ) {
     let mut buffer = vec![0u8; READ_BUFFER_SIZE];
     let mut events = Events::new();
+    // Takes the shell's private completion sequences out of the output before the emulator sees it.
+    let mut private_osc = PrivateOscFilter::new();
+    let mut clean = Vec::with_capacity(READ_BUFFER_SIZE);
 
     while !shared.shutdown.load(Ordering::Acquire) {
         let discarding = shared.discard_output.load(Ordering::Acquire);
@@ -549,11 +553,19 @@ fn run_reader(
             continue;
         }
 
-        let (changed, replies, events) = {
+        clean.clear();
+        let completions = private_osc.feed(&buffer[..read], &mut clean);
+        let (changed, replies, mut events) = {
             let mut emulator = shared.emulator.lock();
-            let changed = emulator.advance(&buffer[..read]);
+            let changed = emulator.advance(&clean);
             (changed, emulator.take_replies(), emulator.take_events())
         };
+        events.extend(
+            completions
+                .iter()
+                .filter_map(|payload| Completion::parse(payload))
+                .map(TerminalEvent::Completion),
+        );
         dispatch(&shared, &writer, replies, events, changed);
     }
 

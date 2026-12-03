@@ -387,7 +387,8 @@ impl Workspace {
     /// The login shell, set up to load the app's plugins (`plugins.yml`) instead of the user's own zsh files. If the
     /// setup cannot be made, say why and return the plain shell.
     fn shell_config(&mut self, cx: &mut Context<Self>) -> TerminalConfig {
-        let mut config = TerminalConfig::login_shell();
+        // The shell sends Tab completions to the terminal view, which shows them in its own popup.
+        let mut config = TerminalConfig::login_shell().env("XCTX_NATIVE_COMPLETION", "1");
         let setup = xctx_core::store::data_dir()
             .map_err(|e| e.to_string())
             .and_then(|dir| {

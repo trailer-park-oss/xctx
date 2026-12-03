@@ -20,6 +20,7 @@ use alacritty_terminal::vte::ansi::{
     Rgb as AlacrittyRgb,
 };
 
+use crate::completion::Completion;
 use crate::config::TerminalConfig;
 use crate::size::TermSize;
 use crate::snapshot::{
@@ -40,6 +41,9 @@ pub enum TerminalEvent {
     /// The program asked to put text on the system clipboard (OSC 52 with selector `c` or
     /// none). Requests for the primary selection (`p`, `s`) are ignored.
     ClipboardStore(String),
+    /// The shell offered a list of completions for the word under the cursor, in a private escape sequence
+    /// (see [`crate::Completion`]); the view shows them in its own popup.
+    Completion(Completion),
     /// The program exited. `None` when the status could not be collected.
     Exited(Option<ExitStatus>),
 }

@@ -6,6 +6,7 @@
 
 mod grid;
 mod keys;
+mod popup;
 mod theme;
 mod view;
 
