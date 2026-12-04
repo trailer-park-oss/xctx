@@ -344,6 +344,19 @@ impl SelectionSpan {
     }
 }
 
+/// An SVG anchored to terminal rows reserved by the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineGraphic {
+    /// First viewport row occupied by the graphic.
+    pub row: usize,
+    /// Width of its box in terminal cells.
+    pub cols: usize,
+    /// Height of its box in terminal cells.
+    pub rows: usize,
+    /// Complete, self-contained SVG source.
+    pub svg: String,
+}
+
 /// An owned copy of everything needed to draw the terminal at one moment.
 ///
 /// Taking a snapshot holds the terminal lock only while copying; the snapshot can then be sent
@@ -364,6 +377,8 @@ pub struct GridSnapshot {
     pub modes: TerminalModes,
     /// The visible part of the active selection.
     pub selection: Option<SelectionSpan>,
+    /// Inline SVGs whose reserved rows intersect the viewport.
+    pub graphics: Vec<InlineGraphic>,
     /// How many lines the viewport is scrolled back into history; 0 means following output.
     pub display_offset: usize,
     /// Lines of scrollback currently stored above the screen.

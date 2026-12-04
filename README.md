@@ -11,6 +11,7 @@ terminal or a web page. Panes and tabs drag anywhere: onto a pane's edge to spli
 Every terminal has `harness`, the [xctx-harness](https://github.com/trailer-park-oss/xctx-harness) coding agent,
 bundled with the app. Type `harness` in any pane to start a session in that folder; sign in from the chat with
 `/login` or `/key`. Tab completes its commands and options.
+Harness Markdown tables render as aligned terminal boxes; fenced SVG and Mermaid diagrams render inline.
 
 ## Keys
 

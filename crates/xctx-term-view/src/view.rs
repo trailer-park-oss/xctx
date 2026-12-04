@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{hash::Hash, hash::Hasher};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -10,7 +11,7 @@ use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
     Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla,
     KeyBinding, KeyDownEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NoAction, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine,
+    NoAction, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
     StrikethroughStyle, Subscription, Task, TextAlign, TextRun, TouchPhase, UnderlineStyle,
     WeakEntity, Window, canvas, div, fill, outline, point, prelude::*, px, size,
 };
@@ -924,6 +925,7 @@ struct PreparedFrame {
     bounds: Bounds<Pixels>,
     background: Hsla,
     fills: Vec<(Bounds<Pixels>, Hsla)>,
+    graphics: Vec<PreparedGraphic>,
     selection: Vec<Bounds<Pixels>>,
     selection_color: Hsla,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
@@ -931,6 +933,13 @@ struct PreparedFrame {
     cursor: Option<PreparedCursor>,
     thumb: Option<(Bounds<Pixels>, Hsla)>,
     line_height: Pixels,
+}
+
+struct PreparedGraphic {
+    bounds: Bounds<Pixels>,
+    path: SharedString,
+    svg: Arc<[u8]>,
+    color: Hsla,
 }
 
 /// The inputs to laying out one frame.
@@ -1020,6 +1029,26 @@ impl FrameLayout<'_> {
                 lines.push((origin, self.shape(&segment, window)));
             }
         }
+        let graphics = snapshot
+            .graphics
+            .iter()
+            .map(|graphic| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                graphic.svg.hash(&mut hasher);
+                PreparedGraphic {
+                    bounds: Bounds::new(
+                        self.cell_origin(graphic.row, 0),
+                        size(
+                            self.metrics.cell_width * graphic.cols as f32,
+                            self.metrics.line_height * graphic.rows as f32,
+                        ),
+                    ),
+                    path: format!("terminal-inline-svg-{:x}", hasher.finish()).into(),
+                    svg: Arc::from(graphic.svg.as_bytes()),
+                    color: theme.foreground.into(),
+                }
+            })
+            .collect();
 
         let selection = snapshot
             .selection
@@ -1072,6 +1101,7 @@ impl FrameLayout<'_> {
             bounds: self.bounds,
             background: theme.background.into(),
             fills,
+            graphics,
             selection,
             selection_color: theme.selection.into(),
             lines,
@@ -1148,6 +1178,16 @@ impl PreparedFrame {
         window.paint_quad(fill(self.bounds, self.background));
         for (bounds, color) in self.fills {
             window.paint_quad(fill(bounds, color));
+        }
+        for graphic in self.graphics {
+            let _ = window.paint_svg(
+                graphic.bounds,
+                graphic.path,
+                Some(&graphic.svg),
+                Default::default(),
+                graphic.color,
+                cx,
+            );
         }
         for bounds in self.selection {
             window.paint_quad(fill(bounds, self.selection_color));

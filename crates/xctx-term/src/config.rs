@@ -44,6 +44,7 @@ impl TerminalConfig {
         let mut env = BTreeMap::new();
         env.insert("TERM".to_owned(), "xterm-256color".to_owned());
         env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+        env.insert("XCTX_GRAPHICS".to_owned(), "svg,mermaid".to_owned());
         if let Some(lang) = default_lang(|key| std::env::var_os(key).is_some()) {
             env.insert("LANG".to_owned(), lang.to_owned());
         }

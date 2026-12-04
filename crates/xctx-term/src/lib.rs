@@ -26,7 +26,7 @@ pub use error::TermError;
 pub use session::TerminalSession;
 pub use size::TermSize;
 pub use snapshot::{
-    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot,
+    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot, InlineGraphic,
     KittyKeyboardFlags, MouseEncoding, MouseReporting, Rgb, SelectionSpan, TerminalModes,
     ViewportPoint, default_indexed_color,
 };

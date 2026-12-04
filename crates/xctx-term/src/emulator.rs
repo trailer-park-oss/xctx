@@ -19,12 +19,13 @@ use alacritty_terminal::vte::ansi::{
     Color as AlacrittyColor, CursorShape as AlacrittyCursorShape, NamedColor, Processor,
     Rgb as AlacrittyRgb,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::completion::Completion;
 use crate::config::TerminalConfig;
 use crate::size::TermSize;
 use crate::snapshot::{
-    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot,
+    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot, InlineGraphic,
     KittyKeyboardFlags, MouseEncoding, MouseReporting, Rgb, SelectionSpan, TerminalModes,
     ViewportPoint, default_indexed_color,
 };
@@ -141,6 +142,30 @@ enum Pending {
     Event(TerminalEvent),
 }
 
+const GRAPHIC_PREFIX: &[u8] = b"\x1b]7770;";
+const GRAPHIC_END: &[u8] = b"\x1b\\";
+const MAX_GRAPHIC_SOURCE: usize = 1_000_000;
+
+#[derive(Default)]
+struct GraphicAssembly {
+    encoded: String,
+    cols: usize,
+    rows: usize,
+}
+
+struct StoredGraphic {
+    /// Alacritty line coordinate; history is negative, screen starts at zero.
+    line: i32,
+    cols: usize,
+    rows: usize,
+    svg: String,
+}
+
+enum GraphicItem {
+    Plain(Vec<u8>),
+    Chunk(Vec<u8>),
+}
+
 /// Receives events from alacritty_terminal while it holds `&mut Term`; they are resolved after
 /// parsing, when the emulator can read terminal state again.
 #[derive(Clone, Default)]
@@ -195,6 +220,9 @@ pub struct Emulator {
     generation: u64,
     replies: Vec<u8>,
     events: Vec<TerminalEvent>,
+    graphic_input: Vec<u8>,
+    graphic_assembly: Option<GraphicAssembly>,
+    graphics: Vec<StoredGraphic>,
 }
 
 impl Emulator {
@@ -219,6 +247,9 @@ impl Emulator {
             generation: 0,
             replies: Vec::new(),
             events: Vec::new(),
+            graphic_input: Vec::new(),
+            graphic_assembly: None,
+            graphics: Vec::new(),
         }
     }
 
@@ -229,16 +260,132 @@ impl Emulator {
         if bytes.is_empty() {
             return false;
         }
+        let items = self.extract_graphics(bytes);
         let buffered_before = self.parser.sync_bytes_count();
-        self.parser.advance(&mut self.term, bytes);
+        let mut plain_len = 0;
+        let mut had_graphics = false;
+        for item in items {
+            match item {
+                GraphicItem::Plain(bytes) => {
+                    plain_len += bytes.len();
+                    let history_before = self.term.grid().history_size();
+                    self.parser.advance(&mut self.term, &bytes);
+                    let scrolled = self
+                        .term
+                        .grid()
+                        .history_size()
+                        .saturating_sub(history_before) as i32;
+                    if scrolled > 0 {
+                        for graphic in &mut self.graphics {
+                            graphic.line -= scrolled;
+                        }
+                    }
+                }
+                GraphicItem::Chunk(chunk) => had_graphics |= self.accept_graphic(&chunk),
+            }
+        }
         let had_events = self.resolve_pending();
         // Everything went into the synchronized-update buffer: nothing visible yet.
-        let all_buffered = self.parser.sync_bytes_count() >= buffered_before + bytes.len();
-        let changed = !all_buffered || had_events;
+        let all_buffered =
+            plain_len > 0 && self.parser.sync_bytes_count() >= buffered_before + plain_len;
+        let changed = !all_buffered || had_events || had_graphics;
         if changed {
             self.generation += 1;
         }
         changed
+    }
+
+    /// Removes private xctx graphics sequences before the VT parser sees them. A sequence may
+    /// be split across arbitrary PTY reads, so an incomplete suffix is retained.
+    fn extract_graphics(&mut self, bytes: &[u8]) -> Vec<GraphicItem> {
+        self.graphic_input.extend_from_slice(bytes);
+        let mut items = Vec::new();
+        loop {
+            let Some(start) = find_bytes(&self.graphic_input, GRAPHIC_PREFIX) else {
+                let keep = partial_suffix(&self.graphic_input, GRAPHIC_PREFIX);
+                let end = self.graphic_input.len() - keep;
+                if end > 0 {
+                    items.push(GraphicItem::Plain(self.graphic_input[..end].to_vec()));
+                }
+                self.graphic_input.drain(..end);
+                break;
+            };
+            if start > 0 {
+                items.push(GraphicItem::Plain(self.graphic_input[..start].to_vec()));
+            }
+            let body_start = start + GRAPHIC_PREFIX.len();
+            let Some(relative_end) = find_bytes(&self.graphic_input[body_start..], GRAPHIC_END)
+            else {
+                self.graphic_input.drain(..start);
+                break;
+            };
+            let body_end = body_start + relative_end;
+            items.push(GraphicItem::Chunk(
+                self.graphic_input[body_start..body_end].to_vec(),
+            ));
+            self.graphic_input.drain(..body_end + GRAPHIC_END.len());
+        }
+        items
+    }
+
+    /// Reassembles OSC chunks and anchors a completed SVG above the cursor, in the rows the
+    /// sender reserved immediately after the sequence.
+    fn accept_graphic(&mut self, chunk: &[u8]) -> bool {
+        let Ok(chunk) = std::str::from_utf8(chunk) else {
+            self.graphic_assembly = None;
+            return false;
+        };
+        let Some((params, data)) = chunk.rsplit_once(';') else {
+            self.graphic_assembly = None;
+            return false;
+        };
+        if params.contains("kind=svg") {
+            let Some(cols) = graphic_param(params, "cols") else {
+                return false;
+            };
+            let Some(rows) = graphic_param(params, "rows") else {
+                return false;
+            };
+            self.graphic_assembly = Some(GraphicAssembly {
+                encoded: String::new(),
+                cols,
+                rows,
+            });
+        }
+        let Some(assembly) = &mut self.graphic_assembly else {
+            return false;
+        };
+        if assembly.encoded.len().saturating_add(data.len()) > MAX_GRAPHIC_SOURCE * 2 {
+            self.graphic_assembly = None;
+            return false;
+        }
+        assembly.encoded.push_str(data);
+        if params.contains("more=1") {
+            return false;
+        }
+        let Some(assembly) = self.graphic_assembly.take() else {
+            return false;
+        };
+        let Ok(decoded) = STANDARD.decode(assembly.encoded) else {
+            return false;
+        };
+        if decoded.len() > MAX_GRAPHIC_SOURCE {
+            return false;
+        }
+        let Ok(svg) = String::from_utf8(decoded) else {
+            return false;
+        };
+        if !svg.trim_start().starts_with("<svg") {
+            return false;
+        }
+        let cursor = self.term.renderable_content().cursor.point.line.0;
+        self.graphics.push(StoredGraphic {
+            line: cursor,
+            cols: assembly.cols,
+            rows: assembly.rows,
+            svg,
+        });
+        true
     }
 
     /// When a synchronized update (mode 2026) in progress must be flushed even if the program
@@ -582,6 +729,20 @@ impl Emulator {
             .as_ref()
             .and_then(|selection| selection.to_range(&self.term))
             .and_then(|range| visible_span(range.start, range.end, display_offset, rows, cols));
+        let graphics = self
+            .graphics
+            .iter()
+            .filter_map(|graphic| {
+                let row = graphic.line + display_offset as i32;
+                let end = row + graphic.rows as i32;
+                (end > 0 && row < rows as i32).then(|| InlineGraphic {
+                    row: row.max(0) as usize,
+                    cols: graphic.cols.min(cols),
+                    rows: graphic.rows.min(rows.saturating_sub(row.max(0) as usize)),
+                    svg: graphic.svg.clone(),
+                })
+            })
+            .collect();
 
         GridSnapshot {
             cols,
@@ -591,6 +752,7 @@ impl Emulator {
             title: self.title.clone(),
             modes: self.modes(),
             selection,
+            graphics,
             display_offset,
             history_size: grid.history_size(),
             generation: self.generation,
@@ -683,6 +845,28 @@ fn window_size(size: TermSize) -> WindowSize {
 /// The grid line shown at a viewport row.
 fn viewport_line(row: usize, display_offset: usize) -> Line {
     Line(row as i32 - display_offset as i32)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Bytes at the end of `input` that could be the start of `prefix`.
+fn partial_suffix(input: &[u8], prefix: &[u8]) -> usize {
+    (1..prefix.len().min(input.len() + 1))
+        .rev()
+        .find(|&len| input.ends_with(&prefix[..len]))
+        .unwrap_or(0)
+}
+
+fn graphic_param(params: &str, name: &str) -> Option<usize> {
+    params
+        .split(',')
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))
+        .and_then(|value| value.parse().ok())
+        .filter(|&value| value > 0)
 }
 
 /// Clips a grid-coordinate selection to the viewport.
@@ -1217,6 +1401,36 @@ mod tests {
         );
         emulator.advance(b"\x1b]52;p;aGk=\x07\x1b]52;s;aGk=\x07");
         assert_eq!(emulator.take_events(), vec![]);
+    }
+
+    #[test]
+    fn private_graphics_sequence_is_reassembled_and_removed_from_text() {
+        let mut emulator = emulator(20, 6);
+        let svg = r#"<svg viewBox="0 0 20 10"><path d="M0 0L20 10"/></svg>"#;
+        let encoded = STANDARD.encode(svg);
+        let split = encoded.len() / 2;
+        let first = format!(
+            "\x1b]7770;kind=svg,cols=10,rows=2,more=1;{}\x1b\\",
+            &encoded[..split]
+        );
+        let second = format!("\x1b]7770;more=0;{}\x1b\\\n\n", &encoded[split..]);
+        // Split both the private prefix and its string terminator across PTY reads.
+        emulator.advance(&first.as_bytes()[..4]);
+        emulator.advance(&first.as_bytes()[4..first.len() - 1]);
+        emulator.advance(&first.as_bytes()[first.len() - 1..]);
+        emulator.advance(second.as_bytes());
+
+        let snapshot = emulator.snapshot();
+        assert_eq!(snapshot.text().trim(), "");
+        assert_eq!(
+            snapshot.graphics,
+            vec![InlineGraphic {
+                row: 0,
+                cols: 10,
+                rows: 2,
+                svg: svg.to_owned(),
+            }]
+        );
     }
 
     #[test]

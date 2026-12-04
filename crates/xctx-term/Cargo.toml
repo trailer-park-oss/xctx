@@ -6,6 +6,7 @@ description = "Terminal session backend for xctx: PTY, emulation, grid snapshots
 
 [dependencies]
 alacritty_terminal = { version = "0.26.0", default-features = false }
+base64 = "0.22"
 bitflags = "2"
 libc = "0.2"
 polling = "3"
