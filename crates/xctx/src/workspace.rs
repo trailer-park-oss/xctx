@@ -1670,6 +1670,7 @@ impl Workspace {
             .justify_center()
             .gap(Theme::SPACE_3)
             .text_color(theme.text_muted)
+            .child(crate::logo::logo(px(96.0)))
             .child(
                 self.start_error
                     .clone()

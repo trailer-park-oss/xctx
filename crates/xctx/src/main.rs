@@ -3,6 +3,7 @@
 
 mod browser;
 mod keymap;
+mod logo;
 mod tabs;
 mod theme;
 mod ui_prefs;

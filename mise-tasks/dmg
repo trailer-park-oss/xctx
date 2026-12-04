@@ -11,13 +11,22 @@ APP="xctx.app"
 DMG="xctx.dmg"
 VOLUME="xctx"
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE" "$STAGE.rw.dmg"' EXIT
 
 cp -R "$APP" "$STAGE/$APP"
 ln -s /Applications "$STAGE/Applications"
+# The mounted volume shows the app icon: Finder reads .VolumeIcon.icns when the volume has the custom-icon flag.
+cp macos/xctx.icns "$STAGE/.VolumeIcon.icns"
 
-rm -f "$DMG"
-hdiutil create -quiet -volname "$VOLUME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
+rm -f "$DMG" "$STAGE.rw.dmg"
+hdiutil create -quiet -volname "$VOLUME" -srcfolder "$STAGE" -fs HFS+ -format UDRW "$STAGE.rw.dmg"
+MOUNT="$(mktemp -d)"
+hdiutil attach -quiet -nobrowse -noautoopen -mountpoint "$MOUNT" "$STAGE.rw.dmg"
+SetFile -a C "$MOUNT"
+hdiutil detach -quiet "$MOUNT"
+rmdir "$MOUNT"
+hdiutil convert -quiet "$STAGE.rw.dmg" -format UDZO -o "$DMG"
+rm -f "$STAGE.rw.dmg"
 
 IDENTITY="${XCTX_SIGN_IDENTITY:--}"
 if [ "$IDENTITY" = "-" ]; then

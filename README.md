@@ -1,3 +1,5 @@
+<p align="center"><img src="macos/xctx.svg" alt="xctx icon: two leaves crossing to form an x on a sunrise tile" width="128"></p>
+
 # xctx
 
 xctx is a terminal multiplexer for macOS, built with Rust and GPUI: tabs of split panes, where a pane is a

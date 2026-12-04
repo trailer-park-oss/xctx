@@ -97,3 +97,9 @@ newest commit; offline, the last build is kept). `mise run bundle` runs it first
 `harness` on its PATH, with Tab completion for its commands and options (`xctx-tools`). It starts without
 credentials; `/login` or `/key` in the chat signs in. `crates/xctx-term/tests/harness.rs` runs the built harness
 in xctx's terminal emulator.
+
+## App icon
+
+The icon is drawn in `macos/xctx.svg`, the x of xctx made of two crossing leaves on a sunrise tile. `mise run icon`
+renders it into `macos/xctx.icns`; commit both. `mise run bundle` copies the `.icns` into the app, `mise run dmg` makes it the
+mounted volume's icon, and the app draws the SVG itself on its empty window (`crates/xctx/src/logo.rs`).

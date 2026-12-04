@@ -94,3 +94,15 @@ of them, because it means error, and each is at least 3:1 against every surface 
 | 5 magenta | `#d06fed` | `#9b36b7` | | 13 bright magenta | `#e69dfc` | `#b65fd0` |
 | 6 cyan | `#13d1cd` | `#0b7d86` | | 14 bright cyan | `#75efea` | `#1397a1` |
 | 7 white | `#c3c9d3` | `#545b69` | | 15 bright white | `#f7f9fc` | `#9aa1ae` |
+
+## App icon
+
+The icon (`macos/xctx.svg`, also shown on the empty window and in the README) is the one place outside `Theme`: its
+colours are its own, chosen to be bright rather than to match the window.
+
+| Part | Colours |
+| --- | --- |
+| Tile, a sunrise gradient from top left to bottom right | `#ffb38a` to `#ffe07a` |
+| Front leaf, top to bottom | `#4ade80` to `#15803d` |
+| Back leaf, top to bottom | `#2dd4bf` to `#0f766e` |
+| Leaf veins | `#ffffff` at 60% |
