@@ -142,7 +142,8 @@ enum Pending {
     Event(TerminalEvent),
 }
 
-const GRAPHIC_PREFIX: &[u8] = b"\x1b]7770;";
+/// 7770 belongs to the shell's completion lists (see `completion.rs`).
+const GRAPHIC_PREFIX: &[u8] = b"\x1b]7771;";
 const GRAPHIC_END: &[u8] = b"\x1b\\";
 const MAX_GRAPHIC_SOURCE: usize = 1_000_000;
 
@@ -270,18 +271,18 @@ impl Emulator {
                     plain_len += bytes.len();
                     let history_before = self.term.grid().history_size();
                     self.parser.advance(&mut self.term, &bytes);
-                    let scrolled = self
-                        .term
-                        .grid()
-                        .history_size()
-                        .saturating_sub(history_before) as i32;
-                    if scrolled > 0 {
-                        for graphic in &mut self.graphics {
-                            graphic.line -= scrolled;
-                        }
-                    }
+                    self.shift_graphics(history_before);
                 }
-                GraphicItem::Chunk(chunk) => had_graphics |= self.accept_graphic(&chunk),
+                GraphicItem::Chunk(chunk) => {
+                    // A graphic is anchored at the cursor row, which lags behind while a
+                    // synchronized update still holds earlier output back, so apply it first.
+                    if self.parser.sync_bytes_count() > 0 {
+                        let history_before = self.term.grid().history_size();
+                        self.parser.stop_sync(&mut self.term);
+                        self.shift_graphics(history_before);
+                    }
+                    had_graphics |= self.accept_graphic(&chunk);
+                }
             }
         }
         let had_events = self.resolve_pending();
@@ -293,6 +294,20 @@ impl Emulator {
             self.generation += 1;
         }
         changed
+    }
+
+    /// Moves stored graphics up with the text when output scrolled lines into history.
+    fn shift_graphics(&mut self, history_before: usize) {
+        let scrolled = self
+            .term
+            .grid()
+            .history_size()
+            .saturating_sub(history_before) as i32;
+        if scrolled > 0 {
+            for graphic in &mut self.graphics {
+                graphic.line -= scrolled;
+            }
+        }
     }
 
     /// Removes private xctx graphics sequences before the VT parser sees them. A sequence may
@@ -1404,16 +1419,34 @@ mod tests {
     }
 
     #[test]
+    fn a_graphic_inside_a_synchronized_update_anchors_below_the_text_before_it() {
+        let mut emulator = emulator(20, 10);
+        let svg = "<svg viewBox=\"0 0 1 1\"></svg>";
+        let osc = format!(
+            "\x1b]7771;kind=svg,cols=10,rows=2,more=0;{}\x1b\\",
+            STANDARD.encode(svg)
+        );
+        // The harness draws every update between `?2026h` and `?2026l`.
+        let output = format!("\x1b[?2026hone\r\ntwo\r\n{osc}\n\nafter\x1b[?2026l");
+        emulator.advance(output.as_bytes());
+
+        let snapshot = emulator.snapshot();
+        assert_eq!(snapshot.graphics.len(), 1);
+        assert_eq!(snapshot.graphics[0].row, 2);
+        assert_eq!(snapshot.row_text(4), "after");
+    }
+
+    #[test]
     fn private_graphics_sequence_is_reassembled_and_removed_from_text() {
         let mut emulator = emulator(20, 6);
         let svg = r#"<svg viewBox="0 0 20 10"><path d="M0 0L20 10"/></svg>"#;
         let encoded = STANDARD.encode(svg);
         let split = encoded.len() / 2;
         let first = format!(
-            "\x1b]7770;kind=svg,cols=10,rows=2,more=1;{}\x1b\\",
+            "\x1b]7771;kind=svg,cols=10,rows=2,more=1;{}\x1b\\",
             &encoded[..split]
         );
-        let second = format!("\x1b]7770;more=0;{}\x1b\\\n\n", &encoded[split..]);
+        let second = format!("\x1b]7771;more=0;{}\x1b\\\n\n", &encoded[split..]);
         // Split both the private prefix and its string terminator across PTY reads.
         emulator.advance(&first.as_bytes()[..4]);
         emulator.advance(&first.as_bytes()[4..first.len() - 1]);

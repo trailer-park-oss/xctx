@@ -188,6 +188,19 @@ fn a_completion_sequence_becomes_an_event_and_never_reaches_the_screen() {
 }
 
 #[test]
+fn an_inline_svg_sequence_survives_the_completion_filter() {
+    // `<svg viewBox="0 0 1 1"></svg>`, as the harness sends it.
+    let (session, _events) = spawn(sh(
+        "printf '\\033]7771;kind=svg,cols=10,rows=2,more=0;PHN2ZyB2aWV3Qm94PSIwIDAgMSAxIj48L3N2Zz4=\\033\\\\\\n\\nafter'; read x",
+    ));
+    wait_for_text(&session, |text| text.contains("after"));
+    let graphics = session.snapshot().graphics;
+    assert_eq!(graphics.len(), 1, "{graphics:?}");
+    assert_eq!(graphics[0].svg, r#"<svg viewBox="0 0 1 1"></svg>"#);
+    assert_eq!((graphics[0].cols, graphics[0].rows), (10, 2));
+}
+
+#[test]
 fn default_environment_advertises_truecolor() {
     let (session, _events) =
         spawn(sh(r#"echo "$TERM $COLORTERM $XCTX_TEST""#).env("XCTX_TEST", "set"));
