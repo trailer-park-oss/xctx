@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 #MISE description="Assemble release build into xctx.app bundle"
-#MISE depends=["build", "tools"]
+#MISE depends=["build", "tools", "harness"]
 set -eu
 
 APP="xctx.app"

@@ -1,5 +1,6 @@
 # xctx's command-line tool setup. Each line only does something when its program is available, so a Mac without
-# a tool is unaffected. fzf, starship, zoxide, lsd, bat, delta and lazygit come with the app (`shell/tools.txt`);
+# a tool is unaffected. fzf, starship, zoxide, lsd, bat, delta and lazygit come with the app (`shell/tools.txt`), and
+# so does harness, the xctx-harness coding agent (`mise-tasks/harness`);
 # `shell/Brewfile` lists the optional rest, installed with `brew bundle --file=Brewfile`.
 
 # mise: puts the node, rust and other versions a project pins on the PATH, which the prompt then shows.
@@ -37,3 +38,15 @@ fi
 
 (( $+commands[lazygit] )) && alias lg=lazygit
 (( $+commands[lazydocker] )) && alias lzd=lazydocker
+
+# harness, the coding agent: Tab completes its commands and options. The completion script is cached in xctx's
+# folder and made again whenever the harness program is newer than the cache, so an update brings its new options.
+if (( $+commands[harness] && $+functions[compdef] )); then
+  () {
+    local cache="${ZDOTDIR:-$HOME}/harness-completion.zsh"
+    if [[ ! -s $cache || $commands[harness] -nt $cache ]]; then
+      harness completions zsh >| "$cache.tmp" 2>/dev/null && mv -f "$cache.tmp" "$cache" || rm -f "$cache.tmp"
+    fi
+    [[ -s $cache ]] && source "$cache"
+  }
+fi

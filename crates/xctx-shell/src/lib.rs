@@ -460,6 +460,10 @@ mod tests {
             ("lazygit", "true"),
             ("starship", "echo STARSHIP_LOADED=yes"),
             ("mise", "echo MISE_LOADED=yes"),
+            (
+                "harness",
+                "printf '%s\\n' '#compdef harness' '_harness() { :; }' 'compdef _harness harness'",
+            ),
         ] {
             let path = bin.path().join(name);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -470,7 +474,7 @@ mod tests {
             .args([
                 "-i",
                 "-c",
-                "print -r -- $FZF_LOADED $ZOXIDE_LOADED ${aliases[cat]} ${aliases[kubectl]} $_ZO_DATA_DIR ${aliases[lg]} $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $STARSHIP_LOADED $MISE_LOADED",
+                "print -r -- $FZF_LOADED $ZOXIDE_LOADED ${aliases[cat]} ${aliases[kubectl]} $_ZO_DATA_DIR ${aliases[lg]} $GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0 $STARSHIP_LOADED $MISE_LOADED ${_comps[harness]}",
             ])
             .env("HOME", home.path())
             .env("ZDOTDIR", &zdotdir)
@@ -481,7 +485,7 @@ mod tests {
         let zoxide = zdotdir.join("zoxide");
         assert!(
             text.contains(&format!(
-                "yes yes bat --paging=never kubecolor {} lazygit core.pager=delta yes yes",
+                "yes yes bat --paging=never kubecolor {} lazygit core.pager=delta yes yes _harness",
                 zoxide.display()
             )),
             "{text}"

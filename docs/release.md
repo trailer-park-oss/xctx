@@ -90,3 +90,10 @@ the app, which notarization requires.
 To update a tool, change its URL and hash in `shell/tools.txt`; GitHub shows each release asset's SHA-256. Only
 permissively licensed tools belong there (no GPL).
 
+The coding agent, [xctx-harness](https://github.com/trailer-park-oss/xctx-harness), ships the same way but is
+built from source, always from the newest commit on its `main`: `mise run harness` checks it out into
+`target/xctx-harness`, builds it, and installs `shell/bin/harness` (skipped when that build is already from the
+newest commit; offline, the last build is kept). `mise run bundle` runs it first. Every xctx terminal then has
+`harness` on its PATH, with Tab completion for its commands and options (`xctx-tools`). It starts without
+credentials; `/login` or `/key` in the chat signs in. `crates/xctx-term/tests/harness.rs` runs the built harness
+in xctx's terminal emulator.
