@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::HashMap, hash::Hash, hash::Hasher};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
@@ -10,9 +11,10 @@ use gpui::{
     AnimationExt as _, AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
     Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Hitbox, HitboxBehavior, Hsla,
     Image, ImageFormat, KeyBinding, KeyDownEvent, ModifiersChangedEvent, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent,
-    ShapedLine, StrikethroughStyle, Subscription, Task, TextAlign, TextRun, TouchPhase,
-    UnderlineStyle, WeakEntity, Window, canvas, div, fill, outline, point, prelude::*, px, size,
+    MouseMoveEvent, MouseUpEvent, NoAction, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
+    ScrollEvent, ShapedLine, StrikethroughStyle, Subscription, Task, TextAlign, TextRun,
+    TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, fill, outline, point, prelude::*,
+    px, size,
 };
 use xctx_term::input::{
     self, MouseButton as TermMouseButton, MouseEvent as TermMouseEvent, MouseEventKind,
@@ -112,6 +114,9 @@ pub struct TerminalView {
     /// resize, scrolling, selection) bumps the session's generation; theme, font, focus and
     /// hover are applied when the frame is laid out, so they need no new snapshot.
     snapshot: Option<GridSnapshot>,
+    /// SVGs rasterized once for the image painter. Decoding during paint is asynchronous and
+    /// cannot complete while each frame creates a fresh image source.
+    graphic_images: HashMap<u64, Option<Arc<RenderImage>>>,
     /// Whether a left-button selection drag is in progress. The selection starts on mouse-down,
     /// so it stays anchored to the text under the pointer while output scrolls the screen.
     selection_dragging: bool,
@@ -243,6 +248,7 @@ impl TerminalView {
             bounds: None,
             grid_size,
             snapshot: None,
+            graphic_images: HashMap::new(),
             selection_dragging: false,
             reported_press: None,
             last_hover_point: None,
@@ -817,6 +823,7 @@ impl TerminalView {
         metrics: CellMetrics,
         focused: bool,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> PreparedFrame {
         self.bounds = Some(bounds);
         self.metrics = Some(metrics);
@@ -830,6 +837,13 @@ impl TerminalView {
 
         let session = &self.session;
         let snapshot = self.snapshot.get_or_insert_with(|| session.snapshot());
+        for graphic in &snapshot.graphics {
+            let key = graphic_key(&graphic.svg);
+            self.graphic_images.entry(key).or_insert_with(|| {
+                let image = Image::from_bytes(ImageFormat::Svg, graphic.svg.as_bytes().to_vec());
+                image.to_image_data(cx.svg_renderer()).ok()
+            });
+        }
         let hovered_spans = self
             .hovered_link
             .as_ref()
@@ -842,7 +856,7 @@ impl TerminalView {
             theme: &self.theme,
             hovered_spans,
         };
-        frame.prepare(snapshot, focused, window)
+        frame.prepare(snapshot, &self.graphic_images, focused, window)
     }
 
     /// Takes a new snapshot if the cached one is out of date. One lock when it is current.
@@ -936,7 +950,13 @@ struct PreparedFrame {
 
 struct PreparedGraphic {
     bounds: Bounds<Pixels>,
-    image: Arc<Image>,
+    image: Arc<RenderImage>,
+}
+
+fn graphic_key(svg: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    svg.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The inputs to laying out one frame.
@@ -1005,6 +1025,7 @@ impl FrameLayout<'_> {
     fn prepare(
         &self,
         snapshot: &GridSnapshot,
+        graphic_images: &HashMap<u64, Option<Arc<RenderImage>>>,
         focused: bool,
         window: &mut Window,
     ) -> PreparedFrame {
@@ -1029,18 +1050,17 @@ impl FrameLayout<'_> {
         let graphics = snapshot
             .graphics
             .iter()
-            .map(|graphic| PreparedGraphic {
-                bounds: Bounds::new(
-                    self.cell_origin(graphic.row, 0),
-                    size(
-                        self.metrics.cell_width * graphic.cols as f32,
-                        self.metrics.line_height * graphic.rows as f32,
+            .filter_map(|graphic| {
+                Some(PreparedGraphic {
+                    bounds: Bounds::new(
+                        self.cell_origin(graphic.row, 0),
+                        size(
+                            self.metrics.cell_width * graphic.cols as f32,
+                            self.metrics.line_height * graphic.rows as f32,
+                        ),
                     ),
-                ),
-                image: Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    graphic.svg.as_bytes().to_vec(),
-                )),
+                    image: Arc::clone(graphic_images.get(&graphic_key(&graphic.svg))?.as_ref()?),
+                })
             })
             .collect();
 
@@ -1174,16 +1194,14 @@ impl PreparedFrame {
             window.paint_quad(fill(bounds, color));
         }
         for graphic in self.graphics {
-            if let Some(image) = graphic.image.use_render_image(window, cx) {
-                let _ = window.paint_image(
-                    graphic.bounds,
-                    graphic.bounds,
-                    Default::default(),
-                    image,
-                    0,
-                    false,
-                );
-            }
+            let _ = window.paint_image(
+                graphic.bounds,
+                graphic.bounds,
+                Default::default(),
+                graphic.image,
+                0,
+                false,
+            );
         }
         for bounds in self.selection {
             window.paint_quad(fill(bounds, self.selection_color));
@@ -1441,8 +1459,8 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let frame = view.update(cx, |view, _cx| {
-                            view.prepare_frame(bounds, metrics, focused, window)
+                        let frame = view.update(cx, |view, cx| {
+                            view.prepare_frame(bounds, metrics, focused, window, cx)
                         });
                         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                         (frame, hitbox)
