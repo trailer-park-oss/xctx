@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::engine::{WebView, WindowHost};
 use futures::StreamExt as _;
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, Focusable,
@@ -24,7 +25,6 @@ use xctx_ui::{
         ambient_enabled, ease_out_quint, opacity_for, spring_animation,
     },
 };
-use xctx_web_view::{WebView, WindowHost};
 
 use crate::keymap::{ReloadPage, with_key_chord};
 use crate::workspace::{Pane, PaneBody, Workspace};

@@ -26,6 +26,10 @@ pub enum BrowserError {
         reason: String,
     },
 
+    /// A script run in the page failed, or the page could not be read; the message is the page's own.
+    #[error("{0}")]
+    Script(String),
+
     /// The live browser could not be made, or it was closed (its pane was closed).
     #[error("the browser is not available: {0}")]
     Unavailable(String),

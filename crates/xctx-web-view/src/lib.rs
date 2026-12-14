@@ -14,6 +14,7 @@
 
 #![warn(missing_docs)]
 
+mod automation;
 mod cookies;
 mod geometry;
 
@@ -342,6 +343,7 @@ impl WebView {
         let view = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
             configuration.setWebsiteDataStore(&WKWebsiteDataStore::defaultDataStore(mtm));
+            automation::install(&configuration, mtm);
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
             let view = WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),

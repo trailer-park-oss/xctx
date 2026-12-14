@@ -1,0 +1,21 @@
+[package]
+name = "xctx-chromium"
+version.workspace = true
+edition.workspace = true
+description = "A Chromium (CEF) browser view inside a GPUI window, driven over the DevTools protocol"
+
+[[bin]]
+name = "xctx-helper"
+path = "src/bin/xctx-helper.rs"
+
+[dependencies]
+block2 = "0.6"
+cef = { version = "=158.1.1", features = ["sandbox", "build-util"] }
+futures = "0.3"
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry", "NSString"] }
+raw-window-handle = "0.6"
+serde_json = "1"
+xctx-browser = { path = "../xctx-browser" }

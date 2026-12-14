@@ -41,7 +41,7 @@ use crate::ui_prefs::{UiPrefs, prefs_path};
 
 /// What a new pane runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PaneKindChoice {
+pub(crate) enum PaneKindChoice {
     /// The login shell.
     Shell,
     /// A browser, on this page (the start page when `None`).
@@ -271,6 +271,10 @@ pub(crate) struct Workspace {
     terminal_theme: TerminalTheme,
     pub(crate) prefs: UiPrefs,
     data_dir: Option<PathBuf>,
+    /// The control socket programs in the terminals reach the app through (`XCTX_CONTROL`), when it opened.
+    control_path: Option<PathBuf>,
+    /// The browser pages the coding agent opened and may drive.
+    pub(crate) agent_pages: crate::agent_browser::AgentPages,
     palette: Entity<CommandPalette>,
     palette_open: bool,
     _subscriptions: Vec<Subscription>,
@@ -314,6 +318,13 @@ impl Workspace {
         cx.set_global(theme);
         xctx_ui::sync_kit_theme(theme, window.appearance(), cx);
         let palette = cx.new(|cx| CommandPalette::new(window, cx));
+        let (control_path, control_requests) = match crate::control::start() {
+            Ok((path, requests)) => (Some(path), Some(requests)),
+            Err(e) => {
+                eprintln!("xctx: the control socket could not open: {e}");
+                (None, None)
+            }
+        };
         let subscriptions = vec![
             // Ambient motion (the loading sweep) pauses while the window is inactive; restart it on activation.
             xctx_ui::motion::notify_on_activation(window, cx),
@@ -347,6 +358,8 @@ impl Workspace {
             terminal_theme: terminal_theme(&theme),
             prefs,
             data_dir,
+            control_path,
+            agent_pages: Default::default(),
             palette,
             palette_open: false,
             _subscriptions: subscriptions,
@@ -356,6 +369,19 @@ impl Workspace {
             && let Err(e) = xctx_shell::install_skills(&bundled, &home)
         {
             workspace.error(format!("agent skills: {e}"), cx);
+        }
+        if let Some(mut requests) = control_requests {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(request) = futures::StreamExt::next(&mut requests).await {
+                    let handled = this.update_in(cx, |this, window, cx| {
+                        this.handle_control(request, window, cx)
+                    });
+                    if handled.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         workspace.offer_tools(cx);
         workspace.new_tab_in(home_dir(), window, cx);
@@ -373,7 +399,7 @@ impl Workspace {
     }
 
     /// The position of the tab holding `pane` now, which may not be the tab it started in.
-    fn locate(&self, pane: PaneId) -> Option<usize> {
+    pub(crate) fn locate(&self, pane: PaneId) -> Option<usize> {
         tabs::locate(&self.tabs, pane)
     }
 
@@ -431,6 +457,13 @@ impl Workspace {
     fn shell_config(&mut self, cx: &mut Context<Self>) -> TerminalConfig {
         // The shell sends Tab completions to the terminal view, which shows them in its own popup.
         let mut config = TerminalConfig::login_shell().env("XCTX_NATIVE_COMPLETION", "1");
+        // Programs in the terminal reach the app (to drive the browser pane) through this socket, and anything
+        // that wants to show a web page opens it there.
+        if let Some(path) = &self.control_path {
+            config = config
+                .env("XCTX_CONTROL", path.to_string_lossy())
+                .env("BROWSER", "harness browser open");
+        }
         let setup = xctx_core::store::data_dir()
             .map_err(|e| e.to_string())
             .and_then(|dir| {
@@ -638,7 +671,7 @@ impl Workspace {
     }
 
     /// Show tab `tab_id`, if it is still open.
-    fn show_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tab_index(tab_id) {
             self.show_index(index, window, cx);
         }
@@ -907,26 +940,25 @@ impl Workspace {
     }
 
     /// Split the focused pane along `axis` with a new pane of `kind` in its directory.
-    fn split_with(
+    pub(crate) fn split_with(
         &mut self,
         kind: PaneKindChoice,
         axis: SplitAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<PaneId> {
         let Some(tab) = self.active_tab() else {
             let cwd = self.new_pane_cwd(cx);
             self.new_tab_of(kind, cwd, window, cx);
-            return;
+            return None;
         };
         let target = tab.tree.focused();
         let cwd = self.new_pane_cwd(cx);
         let pane_id = PaneId(self.fresh_id());
-        let Some(pane) = self.spawn_kind(kind, pane_id, cwd, window, cx) else {
-            return;
-        };
+        let pane = self.spawn_kind(kind, pane_id, cwd, window, cx)?;
         let tab = &mut self.tabs[self.active];
-        match tab.tree.split(target, axis, pane_id, 0.5) {
+        let split = tab.tree.split(target, axis, pane_id, 0.5);
+        match &split {
             Ok(_) => {
                 tab.panes.insert(pane_id, pane);
             }
@@ -934,6 +966,7 @@ impl Workspace {
         }
         self.focus_active_pane(window, cx);
         cx.notify();
+        split.ok().map(|_| pane_id)
     }
 
     /// Run `change` on the shown tab's tree, then give the keys to its focused pane.
@@ -1930,13 +1963,14 @@ impl Render for Workspace {
             .on_action(listen!(cx, FocusAddress, |this, window, cx| this
                 .focus_focused_address(window, cx)))
             .on_action(listen!(cx, ReloadPage, |this, _w, cx| this.reload_focused_page(cx)))
-            .on_action(listen!(cx, NewBrowserSplit, |this, window, cx| this
-                .split_with(
+            .on_action(listen!(cx, NewBrowserSplit, |this, window, cx| {
+                this.split_with(
                     PaneKindChoice::Browser(None),
                     SplitAxis::Horizontal,
                     window,
-                    cx
-                )))
+                    cx,
+                );
+            }))
             .on_action(listen!(cx, CloseTab, |this, window, cx| this
                 .close_active_tab(window, cx)))
             .on_action(listen!(cx, NextTab, |this, window, cx| this

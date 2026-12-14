@@ -30,10 +30,17 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>LSEnvironment</key><dict><key>MallocNanoZone</key><string>0</string></dict>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
 </dict>
 </plist>
 EOF
+
+# Chromium: the framework and its helper apps, from the download the build made (see CEF_PATH in mise.toml).
+CEF_DIR=$(find "${CEF_PATH:-$HOME/.cache/xctx/cef}" -maxdepth 2 -type d -name "cef_macos_*" | head -1)
+[ -n "$CEF_DIR" ] || { echo "Chromium was not downloaded: run mise run build first" >&2; exit 1; }
+CHROMIUM_IDENTITY="${XCTX_SIGN_IDENTITY:--}"
+sh scripts/chromium-bundle.sh "$APP" "$BIN_DIR/xctx-helper" "$CEF_DIR" "$CHROMIUM_IDENTITY" scripts/chromium-entitlements.plist
 
 # XCTX_SIGN_IDENTITY names the signing identity (a "Developer ID Application: ..." name or SHA-1 from
 # `security find-identity -v -p codesigning`). Unset, the app is signed ad hoc, which only runs on this Mac.

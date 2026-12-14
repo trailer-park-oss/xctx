@@ -3,13 +3,24 @@ name = "xctx"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["webkit"]
+# The browser pane's engine: WebKit (the system's, no bundle needed) or Chromium (CEF, which needs the app bundle
+# `scripts/chromium-bundle.sh` makes). Chromium wins when both are on; release builds use
+# `--no-default-features --features chromium`.
+webkit = ["dep:xctx-web-view"]
+chromium = ["dep:xctx-chromium"]
+
 [dependencies]
+xctx-chromium = { path = "../xctx-chromium", optional = true }
+base64 = "0.22"
 futures = "0.3"
 libc = "0.2"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "runtime_shaders"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+xctx-browser = { path = "../xctx-browser" }
 xctx-core = { path = "../xctx-core" }
 xctx-import = { path = "../xctx-import" }
 xctx-layout = { path = "../xctx-layout" }
@@ -17,7 +28,7 @@ xctx-shell = { path = "../xctx-shell" }
 xctx-term = { path = "../xctx-term" }
 xctx-term-view = { path = "../xctx-term-view" }
 xctx-ui = { path = "../xctx-ui" }
-xctx-web-view = { path = "../xctx-web-view" }
+xctx-web-view = { path = "../xctx-web-view", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
