@@ -32,6 +32,49 @@ use crate::workspace::{Pane, PaneBody, Workspace};
 /// The page a new browser pane opens when no address is given.
 pub(crate) const START_PAGE: &str = "https://duckduckgo.com/";
 
+/// The current time in Unix seconds.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "cookie" } else { "cookies" }
+}
+
+/// What to tell the user after an import, and whether it should stay until dismissed (it does when something
+/// was skipped or nothing came in).
+fn import_summary(report: &xctx_import::Report, loaded: usize) -> (String, bool) {
+    if report.imported.is_empty() && report.skipped.is_empty() {
+        return ("No other browsers found.".to_owned(), true);
+    }
+    let from: Vec<&str> = report
+        .imported
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut text = match (loaded, from.split_last()) {
+        (0, _) | (_, None) => "No cookies imported.".to_owned(),
+        (n, Some((last, []))) => {
+            format!(
+                "Imported {n} {} from {last}. Reload open pages to use them.",
+                plural(n)
+            )
+        }
+        (n, Some((last, rest))) => format!(
+            "Imported {n} {} from {} and {last}. Reload open pages to use them.",
+            plural(n),
+            rest.join(", ")
+        ),
+    };
+    for (name, why) in &report.skipped {
+        text.push_str(&format!(" {name}: {why}."));
+    }
+    (text, loaded == 0 || !report.skipped.is_empty())
+}
+
 /// What the address field searches with when given words rather than an address.
 const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
 
@@ -403,8 +446,18 @@ impl Workspace {
         let Some(browser) = self.browser_mut(pane) else {
             return;
         };
+        // The page is a native view, so a click in it never reaches the pane: its monitor reports the click here.
+        let clicked = browser.view.user_clicked_inside();
         let address = browser.address.clone();
         let url = browser.view.url();
+        if clicked
+            && self
+                .active_tab()
+                .is_some_and(|tab| tab.tree.contains(pane) && tab.tree.focused() != pane)
+        {
+            self.focus_pane(pane, window, cx);
+            return;
+        }
         let editing = address.focus_handle(cx).is_focused(window);
         if let Some(url) = url.filter(|_| !editing)
             && address.read(cx).value() != url
@@ -684,6 +737,42 @@ impl Workspace {
 
     /// Open `url` in the shown tab's browser: the first browser pane of the tab, else a new one beside the focused
     /// pane.
+    /// Copy the cookies of the other browsers on this Mac into the browser panes' store, then say what happened.
+    /// Reading Chrome-family cookies makes macOS ask for Keychain access, so this runs off the main thread.
+    pub(crate) fn import_browser_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            self.error("could not find your home folder", cx);
+            return;
+        };
+        self.info(
+            "Reading cookies from your browsers… macOS may ask to use the Keychain.",
+            cx,
+        );
+        let now = unix_now();
+        cx.spawn_in(window, async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { xctx_import::import_all(&home, now) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let loaded = match WindowHost::of(window) {
+                    Ok(host) => host.load_cookies(&report.cookies, now),
+                    Err(e) => {
+                        this.error(format!("could not load the cookies: {e}"), cx);
+                        return;
+                    }
+                };
+                let (message, sticky) = import_summary(&report, loaded);
+                if sticky {
+                    this.error(message, cx);
+                } else {
+                    this.info(message, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn open_in_browser(
         &mut self,
         url: &str,
@@ -733,6 +822,39 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_import_summary_names_what_came_in_and_what_was_skipped() {
+        let mut report = xctx_import::Report::default();
+        assert_eq!(
+            import_summary(&report, 0),
+            ("No other browsers found.".into(), true)
+        );
+        report.imported = vec![("Safari".into(), 128)];
+        assert_eq!(
+            import_summary(&report, 128),
+            (
+                "Imported 128 cookies from Safari. Reload open pages to use them.".into(),
+                false
+            )
+        );
+        report.imported.push(("Firefox".into(), 40));
+        report.imported.push(("Arc".into(), 0));
+        report.skipped = vec![(
+            "Google Chrome".into(),
+            "Keychain access was not allowed".into(),
+        )];
+        let (text, sticky) = import_summary(&report, 150);
+        assert!(
+            text.starts_with("Imported 150 cookies from Safari and Firefox."),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("Google Chrome: Keychain access was not allowed."),
+            "{text}"
+        );
+        assert!(sticky);
+    }
 
     #[test]
     fn addresses_become_urls_and_words_become_searches() {

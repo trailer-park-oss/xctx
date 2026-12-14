@@ -30,10 +30,10 @@ use xctx_ui::{
 use crate::browser::BrowserPane;
 use crate::keymap::{
     ActivateTab, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown, FocusLeft, FocusNext,
-    FocusPrev, FocusRight, FocusUp, InstallTools, NewBrowserSplit, NewBrowserTab, NewHypomnemaTab,
-    NewTab, NextTab, PrevTab, Quit, ReloadPage, ResizeDown, ResizeLeft, ResizeRight, ResizeUp,
-    SplitDown, SplitRight, TogglePalette, ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT,
-    key_chord, with_key_chord,
+    FocusPrev, FocusRight, FocusUp, ImportBrowserData, InstallTools, NewBrowserSplit,
+    NewBrowserTab, NewHypomnemaTab, NewTab, NextTab, PrevTab, Quit, ReloadPage, ResizeDown,
+    ResizeLeft, ResizeRight, ResizeUp, SplitDown, SplitRight, TogglePalette, ToggleTranslucency,
+    ToggleZoom, WORKSPACE_CONTEXT, key_chord, with_key_chord,
 };
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
@@ -170,11 +170,53 @@ impl Tab {
         self.focused().map_or(IconName::Terminal, Pane::icon)
     }
 
+    /// Each pane's icon, title and whether it has the focus, in layout order: what the tab shows when it holds a
+    /// split, so every pane is visible in the bar and not only the focused one.
+    fn pane_labels(&self) -> Vec<(IconName, String, bool)> {
+        let focused = self.tree.focused();
+        self.tree
+            .panes()
+            .into_iter()
+            .filter_map(|id| Some((id, self.panes.get(&id)?)))
+            .map(|(id, pane)| (pane.icon(), pane_title(pane), id == focused))
+            .collect()
+    }
+
     /// The tab's title: its focused pane's.
     fn title(&self) -> String {
         self.focused()
             .map_or_else(|| "shell".to_owned(), pane_title)
     }
+}
+
+/// What a tab shows of its panes: the one icon and title when it has a single pane, and with a split each pane's
+/// icon and title side by side, the focused one at full strength.
+fn tab_panes(tab: &Tab, active: bool, theme: &Theme) -> impl IntoElement {
+    let labels = tab.pane_labels();
+    let several = labels.len() > 1;
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(Theme::SPACE_2)
+        .children(labels.into_iter().map(|(icon, title, focused)| {
+            // In a split, the focused pane is the one the tab stands for; the others are quieter.
+            let lit = active && (focused || !several);
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(Theme::SPACE_1)
+                .opacity(if several && !focused { 0.65 } else { 1.0 })
+                .child(Icon::new(icon).size(IconSize::Xs).color(if lit {
+                    theme.accent
+                } else {
+                    theme.text_subtle
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(title))
+        }))
 }
 
 /// What a pane's header and its tab show: the program's title, else its working directory's name.
@@ -1240,6 +1282,14 @@ impl Workspace {
                     "dependencies",
                 ],
             ),
+            PaletteCommand::new(
+                ImportBrowserData,
+                "Import cookies from other browsers",
+                &[
+                    "import", "login", "sign in", "session", "chrome", "safari", "firefox", "arc",
+                    "brave", "edge", "browser",
+                ],
+            ),
             PaletteCommand::new(CloseTab, "Close tab", &[]),
             PaletteCommand::new(NextTab, "Next tab", &[]),
             PaletteCommand::new(PrevTab, "Previous tab", &[]),
@@ -1372,7 +1422,7 @@ impl Workspace {
                         .gap(Theme::SPACE_1)
                         .h(px(28.0))
                         .min_w(px(96.0))
-                        .max_w(px(220.0))
+                        .max_w(px(if tab.panes.len() > 1 { 380.0 } else { 220.0 }))
                         .pl(Theme::SPACE_2)
                         .pr(Theme::SPACE_1)
                         .rounded(Theme::RADIUS_MD)
@@ -1390,12 +1440,7 @@ impl Workspace {
                             tab.text_color(theme.text_muted)
                                 .hover(move |style| style.bg(hover))
                         })
-                        .child(Icon::new(tab.icon()).size(IconSize::Xs).color(if active {
-                            theme.accent
-                        } else {
-                            theme.text_subtle
-                        }))
-                        .child(div().flex_1().min_w_0().truncate().child(tab.title()))
+                        .child(tab_panes(tab, active, &theme))
                         .children(key_chord(&ActivateTab(index), cx).map(|keys| {
                             div().flex_none().text_color(theme.text_subtle).child(keys)
                         }))
@@ -1977,6 +2022,8 @@ impl Render for Workspace {
                 )))
             .on_action(listen!(cx, InstallTools, |this, window, cx| this
                 .install_tools(window, cx)))
+            .on_action(listen!(cx, ImportBrowserData, |this, window, cx| this
+                .import_browser_data(window, cx)))
             .relative()
             .flex()
             .flex_col()

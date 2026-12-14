@@ -3,7 +3,9 @@
 //! The view is a subview of GPUI's native `NSView` ([`WindowHost`]), so it draws above GPUI's Metal layer: the
 //! app places it over the pane every frame it draws the pane ([`WebView::place`]) and hides it on every frame it
 //! does not ([`WebView::end_frame`]). Web Inspector is on (right-click → Inspect Element, macOS 13.3 and
-//! later). Each view has its own non-persistent website data store, so nothing is kept on disk.
+//! later). Every view shares the app's persistent website data store, so a site the user signed in to stays
+//! signed in across panes and launches, and cookies imported from another browser
+//! ([`WindowHost::load_cookies`]) apply to all of them.
 //!
 //! A navigation delegate lets the user go to any web page ([`xctx_browser::user_may_open`]; other schemes are
 //! refused, and why is kept as the view's error) and records why a load failed. Everything runs on the main
@@ -12,6 +14,7 @@
 
 #![warn(missing_docs)]
 
+mod cookies;
 mod geometry;
 
 use std::cell::{Cell, RefCell};
@@ -24,7 +27,7 @@ use gpui::{Bounds, Pixels};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSEvent, NSEventMask, NSView};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
 use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKWebView,
@@ -324,8 +327,8 @@ impl std::fmt::Debug for WebView {
 }
 
 impl WebView {
-    /// A new view in `host`'s window, hidden until it is placed, with Web Inspector on, its own
-    /// non-persistent data store and the navigation delegate. Returns the view and the
+    /// A new view in `host`'s window, hidden until it is placed, with Web Inspector on, the shared
+    /// persistent data store and the navigation delegate. Returns the view and the
     /// receiver of its [`Changes`].
     pub fn new(host: &WindowHost) -> Result<(WebView, Changes)> {
         let mtm = host.mtm;
@@ -338,7 +341,7 @@ impl WebView {
         // SAFETY: WebKit and AppKit calls on the main thread (`mtm`), with objects made here.
         let view = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
-            configuration.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
+            configuration.setWebsiteDataStore(&WKWebsiteDataStore::defaultDataStore(mtm));
             let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
             let view = WKWebView::initWithFrame_configuration(
                 WKWebView::alloc(mtm),
@@ -541,11 +544,24 @@ impl WebView {
     }
 }
 
-/// A local event monitor that hands the keyboard back to GPUI's view when the user clicks outside the web view
-/// while the page has it (GPUI's view does not take first responder on its own).
+/// Command shortcuts the page keeps for itself: editing and selection. Every other Command shortcut belongs to
+/// the app (split, new tab, close, switch tab, palette…), whether or not the page has the keyboard.
+fn page_owns_shortcut(key: &str) -> bool {
+    matches!(key, "c" | "v" | "x" | "a" | "z" | "Z")
+        // Arrows, Delete and the like arrive as private-use characters.
+        || key.chars().next().is_some_and(|c| ('\u{F700}'..='\u{F8FF}').contains(&c) || c == '\u{7f}')
+}
+
+/// A local event monitor with two jobs:
+/// * a click (the page is a native view, so GPUI never sees clicks in it) is noted, and the workspace is told, so
+///   it can focus the pane the click was in; a click outside hands the keyboard back to GPUI's view if the page
+///   had it (GPUI's view does not take first responder on its own);
+/// * a Command shortcut typed while the page has the keyboard goes to the app instead of being swallowed by the
+///   page, except the editing shortcuts in [`page_owns_shortcut`].
 fn focus_monitor(inner: &Rc<Inner>) -> Option<Retained<AnyObject>> {
     let view = inner.view.clone();
     let host = inner.host.clone();
+    let state = Rc::clone(&inner.state);
     let clicked_inside = Rc::clone(&inner.clicked_inside);
     let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit passes a valid event for the duration of the call.
@@ -554,6 +570,21 @@ fn focus_monitor(inner: &Rc<Inner>) -> Option<Retained<AnyObject>> {
             && let Some(window) = view.window()
             && ev.window(mtm).is_some_and(|w| w == window)
         {
+            let page_has_keys = window
+                .firstResponder()
+                .and_then(|r| r.downcast::<NSView>().ok())
+                .is_some_and(|r| r.isDescendantOf(&view));
+            if ev.r#type() == NSEventType::KeyDown {
+                let command = ev.modifierFlags().contains(NSEventModifierFlags::Command);
+                let key = ev
+                    .charactersIgnoringModifiers()
+                    .map(|k| k.to_string())
+                    .unwrap_or_default();
+                if page_has_keys && command && !page_owns_shortcut(&key) {
+                    window.makeFirstResponder(Some(&host));
+                }
+                return event.as_ptr();
+            }
             let point = view.convertPoint_fromView(ev.locationInWindow(), None);
             let bounds = view.bounds();
             let inside = !view.isHidden()
@@ -562,11 +593,10 @@ fn focus_monitor(inner: &Rc<Inner>) -> Option<Retained<AnyObject>> {
                 && point.x <= bounds.origin.x + bounds.size.width
                 && point.y <= bounds.origin.y + bounds.size.height;
             clicked_inside.set(inside);
-            let page_has_keys = window
-                .firstResponder()
-                .and_then(|r| r.downcast::<NSView>().ok())
-                .is_some_and(|r| r.isDescendantOf(&view));
-            if !inside && page_has_keys {
+            if inside {
+                // Wake the pane so it can take the focus the click gave the page.
+                state.borrow_mut().changed();
+            } else if page_has_keys {
                 window.makeFirstResponder(Some(&host));
             }
         }
@@ -575,8 +605,23 @@ fn focus_monitor(inner: &Rc<Inner>) -> Option<Retained<AnyObject>> {
     // SAFETY: installing a monitor on the main thread; AppKit copies the block.
     unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown,
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::KeyDown,
             &handler,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_owns_shortcut;
+
+    #[test]
+    fn the_page_keeps_editing_shortcuts_and_the_app_gets_the_rest() {
+        for key in ["c", "v", "x", "a", "z", "Z", "\u{F702}", "\u{7f}"] {
+            assert!(page_owns_shortcut(key), "{key:?}");
+        }
+        for key in ["d", "D", "t", "w", "k", "r", "l", "1", "9", "\\"] {
+            assert!(!page_owns_shortcut(key), "{key:?}");
+        }
     }
 }

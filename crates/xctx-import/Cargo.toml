@@ -1,0 +1,16 @@
+[package]
+name = "xctx-import"
+version.workspace = true
+edition.workspace = true
+description = "Reads cookies from the browsers installed on this Mac, to carry sessions into the browser pane"
+
+[dependencies]
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+pbkdf2 = "0.12"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+sha1 = "0.10"
+tempfile = "3"
+thiserror = "2"
+xctx-browser = { path = "../xctx-browser" }

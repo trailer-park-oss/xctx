@@ -4,8 +4,10 @@
 
 #![warn(missing_docs)]
 
+pub mod cookie;
 pub mod error;
 pub mod policy;
 
+pub use cookie::Cookie;
 pub use error::{BrowserError, Result};
 pub use policy::user_may_open;

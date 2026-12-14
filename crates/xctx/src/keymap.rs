@@ -65,6 +65,9 @@ actions!(
         /// Open a new tab that installs Homebrew, if missing, and the recommended tools (no key; in the command
         /// palette).
         InstallTools,
+        /// Copy the cookies of the other browsers on this Mac into the browser pane, so its sites start signed
+        /// in (no key; in the command palette).
+        ImportBrowserData,
     ]
 );
 
