@@ -158,9 +158,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Outcome {
-        let Some(url) = params["url"].as_str().map(str::to_owned) else {
-            return Outcome::Now(Err("new_page needs a `url`".to_owned()));
-        };
+        // "Open the browser" with no address shows the start page.
+        let url = params["url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map_or_else(|| crate::browser::START_PAGE.to_owned(), str::to_owned);
         if let Err(e) = xctx_browser::user_may_open(&url) {
             return Outcome::Now(Err(e.to_string()));
         }
