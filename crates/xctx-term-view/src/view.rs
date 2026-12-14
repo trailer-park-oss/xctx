@@ -1666,9 +1666,16 @@ impl Render for TerminalView {
                 status,
                 &self.harness_composer,
                 self.harness_picker.as_ref(),
-                self.harness_cards.len(),
-                self.open_harness_card.is_some(),
-                focused,
+                crate::harness_ui::DockView {
+                    card_count: self.harness_cards.len(),
+                    drawer_open: self.open_harness_card.is_some(),
+                    focused,
+                    // The pane's own width as of the last layout, not the window's: splits are narrower.
+                    width: self.bounds.map_or_else(
+                        || f32::from(window.viewport_size().width),
+                        |b| f32::from(b.size.width),
+                    ),
+                },
                 cx,
             )
         });

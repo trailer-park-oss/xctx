@@ -55,16 +55,33 @@ fn ghost(id: &'static str, theme: Theme) -> gpui::Stateful<gpui::Div> {
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// Layout facts the dock needs besides the harness state.
+pub(crate) struct DockView {
+    pub card_count: usize,
+    pub drawer_open: bool,
+    pub focused: bool,
+    /// Width of the terminal pane in pixels; the bar drops detail as it narrows.
+    pub width: f32,
+}
+
 pub(crate) fn render_composer_dock(
     status: &HarnessStatus,
     composer: &HarnessComposer,
     picker: Option<&HarnessPicker>,
-    card_count: usize,
-    drawer_open: bool,
-    focused: bool,
+    view: DockView,
     cx: &mut Context<TerminalView>,
 ) -> AnyElement {
+    let DockView {
+        card_count,
+        drawer_open,
+        focused,
+        width,
+    } = view;
     let theme = Theme::of(cx);
+    // What fits: the bar drops detail in steps as the pane narrows instead of overlapping.
+    let wide = width >= 900.0;
+    let medium = width >= 700.0;
+    let roomy = width >= 560.0;
     let is_busy = !status.busy.is_empty();
     let has_text = !composer.text.trim().is_empty();
     let has_modal = !composer.modal_title.is_empty() && picker.is_none();
@@ -166,11 +183,13 @@ pub(crate) fn render_composer_dock(
         .child(lamp)
         .child(
             div()
+                .max_w(px(if medium { 220.0 } else { 120.0 }))
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text)
                 .child(model_short.to_owned()),
         )
-        .when(!provider.is_empty(), |el| {
+        .when(!provider.is_empty() && wide, |el| {
             el.child(
                 div()
                     .text_color(theme.text_subtle)
@@ -179,9 +198,10 @@ pub(crate) fn render_composer_dock(
         })
         .child(div().text_color(theme.text_subtle).child("⌄"));
 
-    let effort = (!status.thinking.is_empty()).then(|| render_effort(&status.thinking, theme, cx));
+    let effort =
+        (!status.thinking.is_empty()).then(|| render_effort(&status.thinking, medium, theme, cx));
 
-    let steps_btn = (card_count > 0).then(|| {
+    let steps_btn = (card_count > 0 && roomy).then(|| {
         ghost("harness-dock-steps", theme)
             .when(drawer_open, |el| el.bg(theme.selection))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_latest_harness_card(cx)))
@@ -200,9 +220,10 @@ pub(crate) fn render_composer_dock(
             )
     });
 
-    let busy_label = is_busy.then(|| {
+    let busy_label = (is_busy && medium).then(|| {
         div()
             .pl(px(4.0))
+            .max_w(px(200.0))
             .text_color(theme.text_muted)
             .truncate()
             .child(status.busy.clone())
@@ -213,6 +234,8 @@ pub(crate) fn render_composer_dock(
         .items_center()
         .gap(px(4.0))
         .min_w_0()
+        .flex_shrink(1.0)
+        .overflow_hidden()
         .child(model_btn)
         .when(effort.is_some(), |el| el.child(divider(theme)))
         .children(effort)
@@ -244,23 +267,27 @@ pub(crate) fn render_composer_dock(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .w(px(TRACK))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(theme.border)
-                        .child(div().h_full().w(px(fill)).rounded_full().bg(fill_color)),
-                )
+                .when(roomy, |el| {
+                    el.child(
+                        div()
+                            .w(px(TRACK))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(theme.border)
+                            .child(div().h_full().w(px(fill)).rounded_full().bg(fill_color)),
+                    )
+                })
                 .child(div().text_color(pct_color).child(format!("{pct}%")))
-                .child(
-                    div()
-                        .text_color(theme.text_subtle)
-                        .child(format!("{} left", short_tokens(left))),
-                ),
+                .when(medium, |el| {
+                    el.child(
+                        div()
+                            .text_color(theme.text_subtle)
+                            .child(format!("{} left", short_tokens(left))),
+                    )
+                }),
         );
     }
-    if status.cost_micros > 0 {
+    if status.cost_micros > 0 && wide {
         right_controls = right_controls.child(
             div()
                 .text_color(theme.text_subtle)
@@ -302,9 +329,11 @@ pub(crate) fn render_composer_dock(
 
     let toolbar = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap_x(px(10.0))
+        .gap_y(px(4.0))
         .px(px(6.0))
         .pb(px(6.0))
         .text_size(Theme::TEXT_XS)
@@ -330,7 +359,7 @@ pub(crate) fn render_composer_dock(
         .children(hint_bar)
         .child(toolbar);
 
-    let picker_panel = picker.map(|p| render_picker(p, &composer.text, theme, cx));
+    let picker_panel = picker.map(|p| render_picker(p, &composer.text, width, theme, cx));
 
     div()
         .id("harness-composer-dock")
@@ -359,7 +388,12 @@ pub(crate) fn render_composer_dock(
 
 /// Reasoning effort, inline in the bar: seven stops on a track. Click a stop to set it;
 /// click the name to open the full list.
-fn render_effort(level: &str, theme: Theme, cx: &mut Context<TerminalView>) -> AnyElement {
+fn render_effort(
+    level: &str,
+    with_track: bool,
+    theme: Theme,
+    cx: &mut Context<TerminalView>,
+) -> AnyElement {
     let current = think_level(level);
     const GAP: f32 = 15.0;
     const DOT: f32 = 8.0;
@@ -394,8 +428,12 @@ fn render_effort(level: &str, theme: Theme, cx: &mut Context<TerminalView>) -> A
                             })
                     })
                     .when(!here, |el| {
-                        el.bg(if lit { theme.accent } else { theme.border_strong })
-                            .hover(|h| h.bg(theme.text_muted))
+                        el.bg(if lit {
+                            theme.accent
+                        } else {
+                            theme.border_strong
+                        })
+                        .hover(|h| h.bg(theme.text_muted))
                     }),
             )
     });
@@ -429,8 +467,10 @@ fn render_effort(level: &str, theme: Theme, cx: &mut Context<TerminalView>) -> A
         .items_center()
         .gap(px(8.0))
         .px(px(6.0))
-        .child(div().text_color(theme.text_subtle).child("Effort"))
-        .child(track)
+        .when(with_track, |el| {
+            el.child(div().text_color(theme.text_subtle).child("Effort"))
+                .child(track)
+        })
         .child(
             ghost("harness-thinking-chip", theme)
                 .px(px(6.0))
@@ -554,6 +594,7 @@ fn render_composer_text(
 fn render_picker(
     picker: &HarnessPicker,
     filter: &str,
+    width: f32,
     theme: Theme,
     cx: &mut Context<TerminalView>,
 ) -> AnyElement {
@@ -690,7 +731,10 @@ fn render_picker(
 
     let panel = div()
         .id("harness-picker")
-        .w(px(if kind == Kind::Commands { 520.0 } else { 560.0 }))
+        .w(px((width - 48.0).clamp(
+            240.0,
+            if kind == Kind::Commands { 520.0 } else { 560.0 },
+        )))
         .max_w_full()
         .rounded(px(10.0))
         .overflow_hidden()
