@@ -5,6 +5,7 @@
 //! feel come from [`TerminalFont`] and [`TerminalTheme`].
 
 mod grid;
+mod harness_ui;
 mod keys;
 mod popup;
 mod theme;

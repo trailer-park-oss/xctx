@@ -13,6 +13,7 @@ use alacritty_terminal::sync::FairMutex;
 use polling::{Event, Events, PollMode, Poller};
 
 use crate::completion::{Completion, PrivateOscFilter};
+use crate::harness::HarnessUiEvent;
 use crate::config::TerminalConfig;
 use crate::emulator::{Emulator, SelectionMode, Side, TerminalEvent};
 use crate::error::TermError;
@@ -496,8 +497,10 @@ fn run_reader(
 ) {
     let mut buffer = vec![0u8; READ_BUFFER_SIZE];
     let mut events = Events::new();
-    // Takes the shell's private completion sequences out of the output before the emulator sees it.
+    // Takes private completion (7770) and harness UI (7772) sequences out before the emulator sees them.
     let mut private_osc = PrivateOscFilter::new();
+    let mut harness_osc = PrivateOscFilter::for_prefix(b"\x1b]7772;");
+    let mut stage = Vec::with_capacity(READ_BUFFER_SIZE);
     let mut clean = Vec::with_capacity(READ_BUFFER_SIZE);
 
     while !shared.shutdown.load(Ordering::Acquire) {
@@ -553,8 +556,10 @@ fn run_reader(
             continue;
         }
 
+        stage.clear();
         clean.clear();
-        let completions = private_osc.feed(&buffer[..read], &mut clean);
+        let completions = private_osc.feed(&buffer[..read], &mut stage);
+        let harness_payloads = harness_osc.feed(&stage, &mut clean);
         let (changed, replies, mut events) = {
             let mut emulator = shared.emulator.lock();
             let changed = emulator.advance(&clean);
@@ -565,6 +570,12 @@ fn run_reader(
                 .iter()
                 .filter_map(|payload| Completion::parse(payload))
                 .map(TerminalEvent::Completion),
+        );
+        events.extend(
+            harness_payloads
+                .iter()
+                .filter_map(|payload| HarnessUiEvent::parse(payload))
+                .map(TerminalEvent::HarnessUi),
         );
         dispatch(&shared, &writer, replies, events, changed);
     }

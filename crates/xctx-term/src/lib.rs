@@ -11,6 +11,7 @@ mod completion;
 mod config;
 mod emulator;
 mod error;
+mod harness;
 pub mod input;
 mod pty;
 mod session;
@@ -23,6 +24,9 @@ pub use emulator::{
     Emulator, LinkSpan, SelectionMode, Side, TerminalEvent, TerminalLink, TerminalLinkKind,
 };
 pub use error::TermError;
+pub use harness::{
+    HarnessCard, HarnessComposer, HarnessPicker, HarnessPickerItem, HarnessStatus, HarnessUiEvent,
+};
 pub use session::TerminalSession;
 pub use size::TermSize;
 pub use snapshot::{

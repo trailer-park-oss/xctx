@@ -52,10 +52,10 @@ impl Completion {
     }
 }
 
-/// The start of the private sequence.
+/// The start of the private completion sequence.
 const PREFIX: &[u8] = b"\x1b]7770;";
 /// The most payload kept; a longer sequence is dropped whole.
-const MAX_PAYLOAD: usize = 64 * 1024;
+const MAX_PAYLOAD: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -73,6 +73,7 @@ enum State {
 /// between calls, because a sequence can arrive split across reads.
 #[derive(Debug)]
 pub struct PrivateOscFilter {
+    prefix: &'static [u8],
     state: State,
     payload: Vec<u8>,
     too_long: bool,
@@ -85,9 +86,15 @@ impl Default for PrivateOscFilter {
 }
 
 impl PrivateOscFilter {
-    /// A filter at the start of the output.
+    /// A filter for the completion sequence (`OSC 7770`).
     pub fn new() -> Self {
+        Self::for_prefix(PREFIX)
+    }
+
+    /// A filter for a custom private OSC prefix, for example `b"\x1b]7772;"`.
+    pub fn for_prefix(prefix: &'static [u8]) -> Self {
         Self {
+            prefix,
             state: State::Text,
             payload: Vec::new(),
             too_long: false,
@@ -103,8 +110,8 @@ impl PrivateOscFilter {
             match self.state {
                 State::Text => self.text(byte, out),
                 State::Prefix(matched) => {
-                    if byte == PREFIX[matched] {
-                        self.state = if matched + 1 == PREFIX.len() {
+                    if byte == self.prefix[matched] {
+                        self.state = if matched + 1 == self.prefix.len() {
                             self.payload.clear();
                             self.too_long = false;
                             State::Payload
@@ -113,7 +120,7 @@ impl PrivateOscFilter {
                         };
                     } else {
                         // Not ours after all: give back what was held, then treat this byte normally.
-                        out.extend_from_slice(&PREFIX[..matched]);
+                        out.extend_from_slice(&self.prefix[..matched]);
                         self.state = State::Text;
                         self.text(byte, out);
                     }
@@ -138,7 +145,7 @@ impl PrivateOscFilter {
     }
 
     fn text(&mut self, byte: u8, out: &mut Vec<u8>) {
-        if byte == PREFIX[0] {
+        if byte == self.prefix[0] {
             self.state = State::Prefix(1);
         } else {
             out.push(byte);

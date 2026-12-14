@@ -98,7 +98,7 @@ pub fn bind_keys(cx: &mut App) {
 /// other Command chords are left for the app's key bindings.
 pub struct TerminalView {
     session: Arc<TerminalSession>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     font: TerminalFont,
     theme: TerminalTheme,
     /// Cleared when a wakeup is handled, so the session sends the next one.
@@ -133,6 +133,16 @@ pub struct TerminalView {
     completion: Option<CompletionPopup>,
     /// Counts the popups shown, to tell one from the next.
     completion_generation: u64,
+    /// Native harness UI state (`OSC 7772`): floating status dock and collapsible thinking/tool cards.
+    harness_status: Option<xctx_term::HarnessStatus>,
+    harness_composer: xctx_term::HarnessComposer,
+    harness_picker: Option<xctx_term::HarnessPicker>,
+    /// Wheel travel not yet turned into a picker step.
+    harness_picker_scroll: f32,
+    harness_cards: Vec<xctx_term::HarnessCard>,
+    open_harness_card: Option<String>,
+    /// Preserved top transcript line across an inline collapsible toggle while scrolled up.
+    pending_scroll_top: Option<usize>,
     _event_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -257,6 +267,13 @@ impl TerminalView {
             scroll_remainder: 0.0,
             completion: None,
             completion_generation: 0,
+            harness_status: None,
+            harness_composer: xctx_term::HarnessComposer::default(),
+            harness_picker: None,
+            harness_picker_scroll: 0.0,
+            harness_cards: Vec::new(),
+            open_harness_card: None,
+            pending_scroll_top: None,
             _event_task: event_task,
             _subscriptions: subscriptions,
         }
@@ -304,14 +321,19 @@ impl TerminalView {
     /// Pastes the clipboard's text into the program, bracketed when the program asked for
     /// bracketed paste. Does nothing when the clipboard holds no text.
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        if text.is_empty() {
-            return;
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match text {
+            Some(text) if !text.is_empty() => {
+                let modes = self.session.modes();
+                self.write_input(&input::encode_paste(&text, modes.bracketed_paste), cx);
+            }
+            _ if self.harness_status.is_some() => {
+                // Non-text clipboard item (e.g. screenshot/image) while harness is active:
+                // forward Ctrl-V so harness reads the macOS pasteboard image directly.
+                self.write_input(b"\x16", cx);
+            }
+            _ => {}
         }
-        let modes = self.session.modes();
-        self.write_input(&input::encode_paste(&text, modes.bracketed_paste), cx);
     }
 
     /// Types dropped files into the program as shell-quoted paths (see
@@ -350,8 +372,55 @@ impl TerminalView {
                     Some(CompletionPopup::new(completion, self.completion_generation));
                 cx.notify();
             }
+            TerminalEvent::HarnessUi(ui_event) => {
+                match ui_event {
+                    xctx_term::HarnessUiEvent::Status(status) => {
+                        self.harness_status = Some(status);
+                    }
+                    xctx_term::HarnessUiEvent::Card(card) => {
+                        if let Some(existing) =
+                            self.harness_cards.iter_mut().find(|c| c.id == card.id)
+                        {
+                            *existing = card;
+                        } else {
+                            self.harness_cards.push(card);
+                            if self.harness_cards.len() > 64 {
+                                self.harness_cards.remove(0);
+                            }
+                        }
+                    }
+                    xctx_term::HarnessUiEvent::Composer(composer) => {
+                        self.harness_composer = composer;
+                        if let Some(top_line) = self.pending_scroll_top.take() {
+                            let target_offset =
+                                self.session.history_size().saturating_sub(top_line);
+                            let current = self.session.display_offset();
+                            let delta = target_offset as i32 - current as i32;
+                            if delta != 0 {
+                                self.session.scroll_lines(delta);
+                            }
+                        }
+                    }
+                    xctx_term::HarnessUiEvent::Picker(picker) => {
+                        self.harness_picker = picker;
+                    }
+                    xctx_term::HarnessUiEvent::Clear => {
+                        self.harness_status = None;
+                        self.harness_composer = xctx_term::HarnessComposer::default();
+                        self.harness_picker = None;
+                        self.harness_cards.clear();
+                        self.open_harness_card = None;
+                    }
+                }
+                cx.notify();
+            }
             TerminalEvent::Exited(status) => {
                 self.completion = None;
+                self.harness_status = None;
+                self.harness_composer = xctx_term::HarnessComposer::default();
+                self.harness_picker = None;
+                self.harness_cards.clear();
+                self.open_harness_card = None;
                 cx.emit(TerminalViewEvent::Exited(status.and_then(|s| s.code())));
                 cx.notify();
             }
@@ -568,13 +637,130 @@ impl TerminalView {
         cx.notify();
     }
 
+    pub(crate) fn toggle_latest_harness_card(&mut self, cx: &mut Context<Self>) {
+        self.write_input(b"\x0f", cx);
+    }
+
+    /// Send when idle; while the agent works, steer with typed text or stop with none.
+    pub(crate) fn submit_harness_input(&mut self, cx: &mut Context<Self>) {
+        let busy = self
+            .harness_status
+            .as_ref()
+            .is_some_and(|s| !s.busy.is_empty());
+        let empty = self.harness_composer.text.trim().is_empty();
+        let modal = !self.harness_composer.modal_title.is_empty();
+        self.write_input(
+            if busy && empty && !modal {
+                b"\x1b"
+            } else {
+                b"\r"
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn open_harness_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.run_harness_picker_command(b"/model\r", cx);
+    }
+
+    pub(crate) fn open_harness_thinking_picker(&mut self, cx: &mut Context<Self>) {
+        self.run_harness_picker_command(b"/think\r", cx);
+    }
+
+    fn run_harness_picker_command(&mut self, cmd: &[u8], cx: &mut Context<Self>) {
+        if self.harness_picker.is_some() {
+            self.write_input(b"\x1b", cx);
+            return;
+        }
+        // Works mid-turn too: the harness opens these pickers while the agent runs and
+        // applies the choice when the turn ends.
+        if self.harness_composer.text.is_empty() && self.harness_composer.modal_title.is_empty() {
+            self.write_input(cmd, cx);
+        }
+    }
+
+    pub(crate) fn select_harness_picker_row(&mut self, visible_row: usize, cx: &mut Context<Self>) {
+        let Some(picker) = &self.harness_picker else {
+            return;
+        };
+        let current = picker
+            .items
+            .iter()
+            .position(|item| item.selected)
+            .unwrap_or(0);
+        let delta = visible_row as isize - current as isize;
+        let mut seq = Vec::with_capacity(delta.unsigned_abs() * 3 + 1);
+        let arrow: &[u8] = if delta < 0 { b"\x1b[A" } else { b"\x1b[B" };
+        for _ in 0..delta.unsigned_abs() {
+            seq.extend_from_slice(arrow);
+        }
+        seq.push(b'\r');
+        self.write_input(&seq, cx);
+    }
+
+    pub(crate) fn cancel_harness_picker(&mut self, cx: &mut Context<Self>) {
+        self.write_input(b"\x1b", cx);
+    }
+
+    /// Close an open picker (a click landed outside it). Returns whether one was open.
+    pub(crate) fn dismiss_harness_picker(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.harness_picker.is_some();
+        if open {
+            self.cancel_harness_picker(cx);
+        }
+        open
+    }
+
+    /// Wheel over a picker: the harness owns the list, so each notch becomes an arrow key.
+    pub(crate) fn scroll_harness_picker(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if event.touch_phase == TouchPhase::Started {
+            self.harness_picker_scroll = 0.0;
+        }
+        let rows = match event.delta {
+            ScrollDelta::Lines(lines) => lines.y,
+            ScrollDelta::Pixels(pixels) => pixels.y / (window.line_height() * 1.2),
+        };
+        self.harness_picker_scroll += rows;
+        let steps = self.harness_picker_scroll.trunc();
+        self.harness_picker_scroll -= steps;
+        if steps == 0.0 {
+            return;
+        }
+        // Content follows the fingers: a positive delta scrolls up the list.
+        let arrow: &[u8] = if steps > 0.0 { b"\x1b[A" } else { b"\x1b[B" };
+        let seq = arrow.repeat(steps.abs() as usize);
+        self.write_input(&seq, cx);
+    }
+
+    /// Set the reasoning level from the bar's effort track.
+    pub(crate) fn set_harness_thinking(&mut self, level: &str, cx: &mut Context<Self>) {
+        if !self.harness_composer.text.is_empty() {
+            return;
+        }
+        let mut seq = Vec::new();
+        if self.harness_picker.is_some() || !self.harness_composer.modal_title.is_empty() {
+            seq.push(0x1b); // close whatever is open first
+        }
+        seq.extend_from_slice(format!("/think {level}\r").as_bytes());
+        self.write_input(&seq, cx);
+    }
+
     fn update_hovered_link(&mut self, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
-        let next = if modifiers.platform
-            && !modifiers.control
-            && !modifiers.alt
-            && !self.selection_dragging
-        {
-            self.pointer_cell.and_then(|pt| self.session.link_at(pt))
+        let next = if !self.selection_dragging {
+            let link = self.pointer_cell.and_then(|pt| self.session.link_at(pt));
+            match link {
+                Some(l) if l.target == "xctx://toggle" || l.target.starts_with("xctx://card/") => {
+                    Some(l)
+                }
+                Some(l) if modifiers.platform && !modifiers.control && !modifiers.alt => Some(l),
+                _ => None,
+            }
         } else {
             None
         };
@@ -614,9 +800,35 @@ impl TerminalView {
         if self.completion.take().is_some() {
             cx.notify();
         }
+        // A click on the terminal while a harness picker is open only closes the picker.
+        if self.dismiss_harness_picker(cx) {
+            return;
+        }
         let Some((point, side)) = self.point_for(event.position) else {
             return;
         };
+        // Plain left-click on an xctx://card/<id> or xctx://toggle OSC 8 link toggles it inline in the harness.
+        if event.button == gpui::MouseButton::Left
+            && !event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && let Some(link) = self.session.link_at(point)
+        {
+            if let Some(id) = link.target.strip_prefix("xctx://card/") {
+                let offset = self.session.display_offset();
+                if offset > 0 {
+                    let top_line = self.session.history_size().saturating_sub(offset);
+                    self.pending_scroll_top = Some(top_line);
+                }
+                let seq = format!("\x1b[200~__xctx_toggle__:{id}\x1b[201~");
+                let _ = self.session.write(seq.as_bytes());
+                return;
+            }
+            if link.target == "xctx://toggle" {
+                let _ = self.session.write(b"\x0f");
+                return;
+            }
+        }
         // Cmd+Click opens a file path, URL, or OSC 8 hyperlink even if mouse reporting is on.
         if event.button == gpui::MouseButton::Left
             && event.modifiers.platform
@@ -1449,66 +1661,88 @@ impl Render for TerminalView {
             ..self.theme.foreground
         };
         let pill_fg = self.theme.foreground;
+        let composer_dock = self.harness_status.as_ref().map(|status| {
+            crate::harness_ui::render_composer_dock(
+                status,
+                &self.harness_composer,
+                self.harness_picker.as_ref(),
+                self.harness_cards.len(),
+                self.open_harness_card.is_some(),
+                focused,
+                cx,
+            )
+        });
         div()
             .track_focus(&self.focus_handle)
             .key_context(KEY_CONTEXT)
             .size_full()
-            .relative()
+            .flex()
+            .flex_col()
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let frame = view.update(cx, |view, cx| {
-                            view.prepare_frame(bounds, metrics, focused, window, cx)
-                        });
-                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                        (frame, hitbox)
-                    },
-                    move |_bounds, (frame, hitbox), window, cx| {
-                        frame.paint(window, cx);
-                        register_mouse_handlers(weak_view, hitbox, pointer_link, window);
-                    },
-                )
-                .size_full(),
-            )
-            .children(self.render_completion(metrics, cx))
-            .when(scrolled_up, |el| {
-                el.child(
-                    div()
-                        .id("terminal-jump-bottom")
-                        .absolute()
-                        .right(px(12.0))
-                        .bottom(px(10.0))
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .text_size(px(11.0))
-                        .text_color(pill_fg)
-                        .cursor_pointer()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.session.scroll_to_bottom();
-                            cx.notify();
-                        }))
-                        .child("↓ Bottom"),
-                )
-            })
-            .child(
                 div()
-                    .absolute()
-                    .inset_0()
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        style.bg(highlight).border_2().border_color(Rgba {
-                            a: 1.0,
-                            ..highlight
-                        })
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let frame = view.update(cx, |view, cx| {
+                                    view.prepare_frame(bounds, metrics, focused, window, cx)
+                                });
+                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                                (frame, hitbox)
+                            },
+                            move |_bounds, (frame, hitbox), window, cx| {
+                                frame.paint(window, cx);
+                                register_mouse_handlers(weak_view, hitbox, pointer_link, window);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .children(self.render_completion(metrics, cx))
+                    .when(scrolled_up, |el| {
+                        el.child(
+                            div()
+                                .id("terminal-jump-bottom")
+                                .absolute()
+                                .right(px(12.0))
+                                .bottom(px(10.0))
+                                .px(px(9.0))
+                                .py(px(3.0))
+                                .rounded(px(999.0))
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(pill_border)
+                                .text_size(px(11.0))
+                                .text_color(pill_fg)
+                                .cursor_pointer()
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.session.scroll_to_bottom();
+                                    cx.notify();
+                                }))
+                                .child("↓ Bottom"),
+                        )
                     })
-                    .on_drop(cx.listener(Self::on_external_paths_drop)),
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                style.bg(highlight).border_2().border_color(Rgba {
+                                    a: 1.0,
+                                    ..highlight
+                                })
+                            })
+                            .on_drop(cx.listener(Self::on_external_paths_drop)),
+                    ),
             )
+            .children(composer_dock)
     }
 }
 

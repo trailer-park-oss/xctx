@@ -45,6 +45,8 @@ pub enum TerminalEvent {
     /// The shell offered a list of completions for the word under the cursor, in a private escape sequence
     /// (see [`crate::Completion`]); the view shows them in its own popup.
     Completion(Completion),
+    /// Native harness UI state (`OSC 7772`): floating status dock and collapsible thinking/tool cards.
+    HarnessUi(crate::HarnessUiEvent),
     /// The program exited. `None` when the status could not be collected.
     Exited(Option<ExitStatus>),
 }
