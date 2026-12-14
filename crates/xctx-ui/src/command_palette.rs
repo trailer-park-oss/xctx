@@ -2,19 +2,21 @@
 //! actions, spaces, agents and plugins.
 //!
 //! Matching, prefixes (`>` actions, `@` agents, `#` spaces) and recents ordering come from
-//! [`xctx_nav::palette::search`]; this module draws the results and turns keys and clicks into
+//! [`xctx_core::palette::search`]; this module draws the results and turns keys and clicks into
 //! [`PaletteEvent`]s.
 
 use std::ops::Range;
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, HighlightStyle,
-    KeyBinding, ScrollStrategy, SharedString, StyledText, Subscription, UniformListScrollHandle,
-    Window, actions, div, prelude::*, px, uniform_list,
+    KeyBinding, ScrollStrategy, StyledText, Subscription, UniformListScrollHandle, Window, actions,
+    div, prelude::*, px, uniform_list,
 };
-use xctx_nav::palette::{PaletteItem, PaletteKind, PaletteMatch, Recents, search};
+use xctx_core::palette::{PaletteItem, PaletteKind, PaletteMatch, Recents, search};
 
+use crate::components::{Keycap, KeycapSize};
 use crate::icon::{Icon, IconName, IconSize};
+use crate::motion::{AnimationExt, SPRING_SNAPPY, lerp_unclamped, spring_animation};
 use crate::overlay::{Overlay, OverlayPlacement};
 use crate::prompt::{PromptEvent, PromptInput};
 use crate::theme::Theme;
@@ -27,8 +29,8 @@ const PALETTE_WIDTH: f32 = 640.0;
 const INPUT_HEIGHT: f32 = 44.0;
 const ROW_HEIGHT: f32 = 32.0;
 const MAX_VISIBLE_ROWS: usize = 10;
-const PLACEHOLDER: &str = "Search actions, spaces and agents…";
-const FOOTER: &str = "↑↓ navigate · ↵ run · esc close · > actions  @ agents  # spaces";
+const PLACEHOLDER: &str = "Search actions and tabs…";
+const FOOTER: &str = "↑↓ navigate · ↵ run · esc close · > actions  # tabs";
 
 actions!(
     command_palette,
@@ -210,9 +212,7 @@ impl CommandPalette {
         let selected = index == self.selected;
         let icon = match item.kind {
             PaletteKind::Action => IconName::Command,
-            PaletteKind::Space => IconName::Folder,
-            PaletteKind::Agent => IconName::Writer,
-            PaletteKind::Plugin => IconName::Plugin,
+            PaletteKind::Tab => IconName::Folder,
         };
         let highlight = HighlightStyle {
             color: Some(theme.accent),
@@ -229,10 +229,31 @@ impl CommandPalette {
                 .flex()
                 .flex_none()
                 .gap(Theme::SPACE_0_5)
-                .children(chord.chars().map(|key| keycap(key.to_string(), theme)))
+                .children(chord.chars().map(|key| {
+                    Keycap::new(key.to_string())
+                        .size(KeycapSize::Regular)
+                        .into_div(theme)
+                }))
         });
+        let row_id = ("palette-row", index);
+        // The highlight springs in from slightly inset with a fade, once per selection change.
+        let fill = div()
+            .absolute()
+            .inset_0()
+            .rounded(Theme::RADIUS_MD)
+            .bg(theme.selection)
+            .with_animation(
+                ("palette-row-fill", index),
+                spring_animation(SPRING_SNAPPY),
+                |el, v| {
+                    el.opacity(v.clamp(0.0, 1.0))
+                        .left(px(lerp_unclamped(-6.0, 0.0, v)))
+                        .right(px(lerp_unclamped(6.0, 0.0, v)))
+                },
+            );
         div()
-            .id(("palette-row", index))
+            .id(row_id)
+            .relative()
             .w_full()
             .h(px(ROW_HEIGHT))
             .px(Theme::SPACE_2)
@@ -241,7 +262,7 @@ impl CommandPalette {
             .gap(Theme::SPACE_2)
             .rounded(Theme::RADIUS_MD)
             .cursor_pointer()
-            .when(selected, |row| row.bg(theme.selection))
+            .when(selected, |row| row.child(fill))
             .text_color(theme.text)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
@@ -295,23 +316,6 @@ fn char_ranges(text: &str, indices: &[usize]) -> Vec<Range<usize>> {
         }
     }
     ranges
-}
-
-fn keycap(label: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
-    div()
-        .min_w(px(18.0))
-        .h(px(18.0))
-        .px(Theme::SPACE_1)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(Theme::RADIUS_SM)
-        .bg(theme.raised)
-        .border_1()
-        .border_color(theme.border)
-        .text_size(Theme::TEXT_XS)
-        .text_color(theme.meta)
-        .child(label.into())
 }
 
 impl Render for CommandPalette {
@@ -458,7 +462,7 @@ mod tests {
         let items = vec![
             PaletteItem::new("split.right", PaletteKind::Action, "Split Right"),
             PaletteItem::new("split.down", PaletteKind::Action, "Split Down"),
-            PaletteItem::new("space.home", PaletteKind::Space, "Home"),
+            PaletteItem::new("tab.home", PaletteKind::Tab, "Home"),
         ];
         palette.update_in(cx, |palette, window, cx| palette.open(items, window, cx));
         cx.run_until_parked();

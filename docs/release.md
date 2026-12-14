@@ -24,16 +24,6 @@
 pushed (`git tag v0.1.0 && git push origin v0.1.0`) and attaches it to a GitHub release. A manual run
 (`gh workflow run release.yml`) with no `tag` input builds the dmg and keeps it as a workflow artifact only.
 
-Published releases also attach a signed, notarized `xctx-speech-worker-macos-arm64` asset. The DMG contains
-neither that worker nor its model. The app pins the matching worker's URL and SHA-256 at build time;
-**Set up voice input** in `⌘K` fetches it and the verified model. Artifact-only runs, nightly,
-and plain `mise run dev` do not offer installation.
-
-To try dictation locally on macOS, run `mise run dev-dictation`, then select **Set up voice input**
-in `⌘K`. This builds the worker, uses it as the verified local source, and launches a separate debug app
-bundle so macOS can grant microphone access. The installer still downloads the model. This task defaults to
-`target/dictation-dev-data` instead of the normal app data directory.
-
 It reads five repository secrets:
 
 | Secret | Contents |
@@ -47,7 +37,7 @@ It reads five repository secrets:
 The job imports the certificate into a temporary keychain, stores the notary profile there, runs `mise run dmg`, and
 deletes the keychain afterwards. Secrets never reach pull requests, because the workflow does not run on them.
 
-To rotate the notary password, see "Rotating the notary password" in the README.
+To rotate the notary password, see [below](#rotating-the-notary-password).
 
 ## Each release
 
@@ -61,3 +51,55 @@ mise run dmg
 - Without `XCTX_NOTARY_PROFILE`, the dmg is signed but not notarized, so Gatekeeper still warns on other Macs.
 - `mise run bundle` takes the same `XCTX_SIGN_IDENTITY` and signs the app with the hardened runtime and a secure
   timestamp, as notarization requires.
+
+## Rotating the notary password
+
+The app-specific password lives in two places: your keychain (the `xctx-notary` profile, used by `mise run dmg`) and
+the `NOTARY_PASSWORD` GitHub secret (used by the workflow). To replace it, for example after it leaked:
+
+1. At account.apple.com, under Sign-In and Security, open App-Specific Passwords, revoke the old one, and generate a
+   new one.
+2. Update the local profile:
+
+   ```sh
+   xcrun notarytool store-credentials xctx-notary \
+     --apple-id <apple id> --team-id Y84ZTKZF4B --password <new app-specific password>
+   ```
+
+3. Update the GitHub secret (the command prompts for the value, so it stays out of your shell history):
+
+   ```sh
+   gh secret set NOTARY_PASSWORD -R trailer-park-oss/xctx
+   ```
+
+4. Check that both work:
+
+   ```sh
+   xcrun notarytool history --keychain-profile xctx-notary
+   gh workflow run release.yml -R trailer-park-oss/xctx
+   ```
+
+## Bundled command-line tools
+
+`xctx.app` carries fzf, starship, zoxide, lsd, bat, delta and lazygit (Apple silicon builds), so the terminal setup
+works on a Mac with no Homebrew. They are listed with pinned URLs and SHA-256 hashes in `shell/tools.txt`;
+`mise run tools` downloads them into `shell/bin` (git ignores them), with their licences in `shell/licenses`, and
+`mise run bundle` runs it first. The bundle step signs each program with the same identity and hardened runtime as
+the app, which notarization requires.
+
+To update a tool, change its URL and hash in `shell/tools.txt`; GitHub shows each release asset's SHA-256. Only
+permissively licensed tools belong there (no GPL).
+
+The coding agent, [xctx-harness](https://github.com/trailer-park-oss/xctx-harness), ships the same way but is
+built from source, always from the newest commit on its `main`: `mise run harness` checks it out into
+`target/xctx-harness`, builds it, and installs `shell/bin/harness` (skipped when that build is already from the
+newest commit; offline, the last build is kept). `mise run bundle` runs it first. Every xctx terminal then has
+`harness` on its PATH, with Tab completion for its commands and options (`xctx-tools`). It starts without
+credentials; `/login` or `/key` in the chat signs in. `crates/xctx-term/tests/harness.rs` runs the built harness
+in xctx's terminal emulator.
+
+## App icon
+
+The icon is drawn in `macos/xctx.svg`, the x of xctx made of two crossing leaves on a sunrise tile. `mise run icon`
+renders it into `macos/xctx.icns`; commit both. `mise run bundle` copies the `.icns` into the app, `mise run dmg` makes it the
+mounted volume's icon, and the app draws the SVG itself on its empty window (`crates/xctx/src/logo.rs`).

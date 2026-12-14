@@ -1,0 +1,17 @@
+# The command-line tools xctx's shell setup knows about. Install: brew bundle --file=shell/Brewfile
+# None is required; the setup skips whatever is missing. fzf, starship, zoxide, lsd, bat, delta and lazygit ship
+# inside xctx.app (see tools.txt), so they are not listed here.
+brew "ripgrep"
+brew "fd"
+brew "jq"
+brew "gh"
+brew "act"
+brew "lazydocker"
+brew "ctop"
+brew "dive"
+brew "k9s"
+brew "kubecolor"
+brew "ncdu"
+brew "mtr"
+brew "shellcheck"
+brew "python"

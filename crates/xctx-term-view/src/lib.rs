@@ -5,10 +5,12 @@
 //! feel come from [`TerminalFont`] and [`TerminalTheme`].
 
 mod grid;
+mod harness_ui;
 mod keys;
+mod popup;
 mod theme;
 mod view;
 
 pub use keys::key_event_for_keystroke;
 pub use theme::{CellColors, TerminalFont, TerminalTheme};
-pub use view::{TerminalView, TerminalViewEvent, shell_quote_paths};
+pub use view::{TerminalView, TerminalViewEvent, bind_keys, shell_quote_paths};

@@ -19,10 +19,13 @@ use alacritty_terminal::vte::ansi::{
     Color as AlacrittyColor, CursorShape as AlacrittyCursorShape, NamedColor, Processor,
     Rgb as AlacrittyRgb,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 
+use crate::completion::Completion;
 use crate::config::TerminalConfig;
+use crate::size::TermSize;
 use crate::snapshot::{
-    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot,
+    AnsiColor, Cell, CellFlags, Color, CursorShape, CursorSnapshot, GridSnapshot, InlineGraphic,
     KittyKeyboardFlags, MouseEncoding, MouseReporting, Rgb, SelectionSpan, TerminalModes,
     ViewportPoint, default_indexed_color,
 };
@@ -39,6 +42,11 @@ pub enum TerminalEvent {
     /// The program asked to put text on the system clipboard (OSC 52 with selector `c` or
     /// none). Requests for the primary selection (`p`, `s`) are ignored.
     ClipboardStore(String),
+    /// The shell offered a list of completions for the word under the cursor, in a private escape sequence
+    /// (see [`crate::Completion`]); the view shows them in its own popup.
+    Completion(Completion),
+    /// Native harness UI state (`OSC 7772`): floating status dock and collapsible thinking/tool cards.
+    HarnessUi(crate::HarnessUiEvent),
     /// The program exited. `None` when the status could not be collected.
     Exited(Option<ExitStatus>),
 }
@@ -136,6 +144,31 @@ enum Pending {
     Event(TerminalEvent),
 }
 
+/// 7770 belongs to the shell's completion lists (see `completion.rs`).
+const GRAPHIC_PREFIX: &[u8] = b"\x1b]7771;";
+const GRAPHIC_END: &[u8] = b"\x1b\\";
+const MAX_GRAPHIC_SOURCE: usize = 1_000_000;
+
+#[derive(Default)]
+struct GraphicAssembly {
+    encoded: String,
+    cols: usize,
+    rows: usize,
+}
+
+struct StoredGraphic {
+    /// Alacritty line coordinate; history is negative, screen starts at zero.
+    line: i32,
+    cols: usize,
+    rows: usize,
+    svg: String,
+}
+
+enum GraphicItem {
+    Plain(Vec<u8>),
+    Chunk(Vec<u8>),
+}
+
 /// Receives events from alacritty_terminal while it holds `&mut Term`; they are resolved after
 /// parsing, when the emulator can read terminal state again.
 #[derive(Clone, Default)]
@@ -190,42 +223,36 @@ pub struct Emulator {
     generation: u64,
     replies: Vec<u8>,
     events: Vec<TerminalEvent>,
+    graphic_input: Vec<u8>,
+    graphic_assembly: Option<GraphicAssembly>,
+    graphics: Vec<StoredGraphic>,
 }
 
 impl Emulator {
     /// An empty emulator sized and configured from `config`.
     pub fn new(config: &TerminalConfig) -> Self {
-        let (cols, rows) = clamp_size(config.cols, config.rows);
+        let size = config.size;
         let sink = EventSink::default();
         let term_config = AlacrittyConfig {
             scrolling_history: config.scrollback_lines,
             kitty_keyboard: true,
             ..AlacrittyConfig::default()
         };
-        let term = Term::new(
-            term_config,
-            &GridSize {
-                cols: usize::from(cols),
-                rows: usize::from(rows),
-            },
-            sink.clone(),
-        );
+        let term = Term::new(term_config, &GridSize::from(size), sink.clone());
         Self {
             term,
             parser: Processor::new(),
             sink,
             title: None,
-            window: WindowSize {
-                num_cols: cols,
-                num_lines: rows,
-                cell_width: config.cell_width,
-                cell_height: config.cell_height,
-            },
+            window: window_size(size),
             default_foreground: config.default_foreground,
             default_background: config.default_background,
             generation: 0,
             replies: Vec::new(),
             events: Vec::new(),
+            graphic_input: Vec::new(),
+            graphic_assembly: None,
+            graphics: Vec::new(),
         }
     }
 
@@ -236,16 +263,146 @@ impl Emulator {
         if bytes.is_empty() {
             return false;
         }
+        let items = self.extract_graphics(bytes);
         let buffered_before = self.parser.sync_bytes_count();
-        self.parser.advance(&mut self.term, bytes);
+        let mut plain_len = 0;
+        let mut had_graphics = false;
+        for item in items {
+            match item {
+                GraphicItem::Plain(bytes) => {
+                    plain_len += bytes.len();
+                    let history_before = self.term.grid().history_size();
+                    self.parser.advance(&mut self.term, &bytes);
+                    self.shift_graphics(history_before);
+                }
+                GraphicItem::Chunk(chunk) => {
+                    // A graphic is anchored at the cursor row, which lags behind while a
+                    // synchronized update still holds earlier output back, so apply it first.
+                    if self.parser.sync_bytes_count() > 0 {
+                        let history_before = self.term.grid().history_size();
+                        self.parser.stop_sync(&mut self.term);
+                        self.shift_graphics(history_before);
+                    }
+                    had_graphics |= self.accept_graphic(&chunk);
+                }
+            }
+        }
         let had_events = self.resolve_pending();
         // Everything went into the synchronized-update buffer: nothing visible yet.
-        let all_buffered = self.parser.sync_bytes_count() >= buffered_before + bytes.len();
-        let changed = !all_buffered || had_events;
+        let all_buffered =
+            plain_len > 0 && self.parser.sync_bytes_count() >= buffered_before + plain_len;
+        let changed = !all_buffered || had_events || had_graphics;
         if changed {
             self.generation += 1;
         }
         changed
+    }
+
+    /// Moves stored graphics up with the text when output scrolled lines into history.
+    fn shift_graphics(&mut self, history_before: usize) {
+        let scrolled = self
+            .term
+            .grid()
+            .history_size()
+            .saturating_sub(history_before) as i32;
+        if scrolled > 0 {
+            for graphic in &mut self.graphics {
+                graphic.line -= scrolled;
+            }
+        }
+    }
+
+    /// Removes private xctx graphics sequences before the VT parser sees them. A sequence may
+    /// be split across arbitrary PTY reads, so an incomplete suffix is retained.
+    fn extract_graphics(&mut self, bytes: &[u8]) -> Vec<GraphicItem> {
+        self.graphic_input.extend_from_slice(bytes);
+        let mut items = Vec::new();
+        loop {
+            let Some(start) = find_bytes(&self.graphic_input, GRAPHIC_PREFIX) else {
+                let keep = partial_suffix(&self.graphic_input, GRAPHIC_PREFIX);
+                let end = self.graphic_input.len() - keep;
+                if end > 0 {
+                    items.push(GraphicItem::Plain(self.graphic_input[..end].to_vec()));
+                }
+                self.graphic_input.drain(..end);
+                break;
+            };
+            if start > 0 {
+                items.push(GraphicItem::Plain(self.graphic_input[..start].to_vec()));
+            }
+            let body_start = start + GRAPHIC_PREFIX.len();
+            let Some(relative_end) = find_bytes(&self.graphic_input[body_start..], GRAPHIC_END)
+            else {
+                self.graphic_input.drain(..start);
+                break;
+            };
+            let body_end = body_start + relative_end;
+            items.push(GraphicItem::Chunk(
+                self.graphic_input[body_start..body_end].to_vec(),
+            ));
+            self.graphic_input.drain(..body_end + GRAPHIC_END.len());
+        }
+        items
+    }
+
+    /// Reassembles OSC chunks and anchors a completed SVG above the cursor, in the rows the
+    /// sender reserved immediately after the sequence.
+    fn accept_graphic(&mut self, chunk: &[u8]) -> bool {
+        let Ok(chunk) = std::str::from_utf8(chunk) else {
+            self.graphic_assembly = None;
+            return false;
+        };
+        let Some((params, data)) = chunk.rsplit_once(';') else {
+            self.graphic_assembly = None;
+            return false;
+        };
+        if params.contains("kind=svg") {
+            let Some(cols) = graphic_param(params, "cols") else {
+                return false;
+            };
+            let Some(rows) = graphic_param(params, "rows") else {
+                return false;
+            };
+            self.graphic_assembly = Some(GraphicAssembly {
+                encoded: String::new(),
+                cols,
+                rows,
+            });
+        }
+        let Some(assembly) = &mut self.graphic_assembly else {
+            return false;
+        };
+        if assembly.encoded.len().saturating_add(data.len()) > MAX_GRAPHIC_SOURCE * 2 {
+            self.graphic_assembly = None;
+            return false;
+        }
+        assembly.encoded.push_str(data);
+        if params.contains("more=1") {
+            return false;
+        }
+        let Some(assembly) = self.graphic_assembly.take() else {
+            return false;
+        };
+        let Ok(decoded) = STANDARD.decode(assembly.encoded) else {
+            return false;
+        };
+        if decoded.len() > MAX_GRAPHIC_SOURCE {
+            return false;
+        }
+        let Ok(svg) = String::from_utf8(decoded) else {
+            return false;
+        };
+        if !svg.trim_start().starts_with("<svg") {
+            return false;
+        }
+        let cursor = self.term.renderable_content().cursor.point.line.0;
+        self.graphics.push(StoredGraphic {
+            line: cursor,
+            cols: assembly.cols,
+            rows: assembly.rows,
+            svg,
+        });
+        true
     }
 
     /// When a synchronized update (mode 2026) in progress must be flushed even if the program
@@ -277,19 +434,10 @@ impl Emulator {
         std::mem::take(&mut self.events)
     }
 
-    /// Changes the grid size. Columns below 2 and rows below 1 are raised to those minimums.
-    pub fn resize(&mut self, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
-        let (cols, rows) = clamp_size(cols, rows);
-        self.window = WindowSize {
-            num_cols: cols,
-            num_lines: rows,
-            cell_width,
-            cell_height,
-        };
-        self.term.resize(GridSize {
-            cols: usize::from(cols),
-            rows: usize::from(rows),
-        });
+    /// Changes the grid size (and the cell size reported to programs that ask for it).
+    pub fn resize(&mut self, size: TermSize) {
+        self.window = window_size(size);
+        self.term.resize(GridSize::from(size));
         self.generation += 1;
     }
 
@@ -321,43 +469,33 @@ impl Emulator {
     /// Scrolls the viewport by `delta` lines: positive moves back into history, negative moves
     /// toward the live screen. Clamped to the available history.
     pub fn scroll_lines(&mut self, delta: i32) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Delta(delta));
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Delta(delta), 1);
     }
 
     /// Returns the viewport to the live screen.
     pub fn scroll_to_bottom(&mut self) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Bottom);
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Bottom, 1);
     }
 
     /// Scrolls the viewport to the top of the scrollback history.
     pub fn scroll_to_top(&mut self) {
-        let before = self.display_offset();
-        self.term.scroll_display(Scroll::Top);
-        if self.display_offset() != before {
-            self.generation += 1;
-        }
+        self.scroll(Scroll::Top, 1);
     }
 
     /// Scrolls the viewport by `pages` screens (positive moves up into history, negative down).
     pub fn scroll_page(&mut self, pages: i32) {
-        if pages == 0 {
-            return;
-        }
-        let before = self.display_offset();
         let scroll = if pages > 0 {
             Scroll::PageUp
         } else {
             Scroll::PageDown
         };
-        for _ in 0..pages.unsigned_abs() {
+        self.scroll(scroll, pages.unsigned_abs());
+    }
+
+    /// Applies `scroll` `times` times, bumping the generation if the viewport moved.
+    fn scroll(&mut self, scroll: Scroll, times: u32) {
+        let before = self.display_offset();
+        for _ in 0..times {
             self.term.scroll_display(scroll);
         }
         if self.display_offset() != before {
@@ -552,6 +690,15 @@ impl Emulator {
         }
     }
 
+    /// Whether a selection covers at least one cell, so [`Emulator::selected_text`] would
+    /// return `Some`. Cheaper than that: no text is built.
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.to_range(&self.term).is_some())
+    }
+
     /// The selected text, or `None` when nothing is selected. Soft-wrapped rows are joined,
     /// hard line ends become `\n`, and trailing spaces at each line end are removed.
     pub fn selected_text(&self) -> Option<String> {
@@ -599,6 +746,20 @@ impl Emulator {
             .as_ref()
             .and_then(|selection| selection.to_range(&self.term))
             .and_then(|range| visible_span(range.start, range.end, display_offset, rows, cols));
+        let graphics = self
+            .graphics
+            .iter()
+            .filter_map(|graphic| {
+                let row = graphic.line + display_offset as i32;
+                let end = row + graphic.rows as i32;
+                (end > 0 && row < rows as i32).then(|| InlineGraphic {
+                    row: row.max(0) as usize,
+                    cols: graphic.cols.min(cols),
+                    rows: graphic.rows.min(rows.saturating_sub(row.max(0) as usize)),
+                    svg: graphic.svg.clone(),
+                })
+            })
+            .collect();
 
         GridSnapshot {
             cols,
@@ -608,6 +769,7 @@ impl Emulator {
             title: self.title.clone(),
             modes: self.modes(),
             selection,
+            graphics,
             display_offset,
             history_size: grid.history_size(),
             generation: self.generation,
@@ -678,13 +840,50 @@ impl From<Side> for AlacrittySide {
     }
 }
 
-fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
-    (cols.max(2), rows.max(1))
+impl From<TermSize> for GridSize {
+    fn from(size: TermSize) -> Self {
+        Self {
+            cols: usize::from(size.cols()),
+            rows: usize::from(size.rows()),
+        }
+    }
+}
+
+/// The window size alacritty_terminal reports to programs that ask for it.
+fn window_size(size: TermSize) -> WindowSize {
+    WindowSize {
+        num_cols: size.cols(),
+        num_lines: size.rows(),
+        cell_width: size.cell_width(),
+        cell_height: size.cell_height(),
+    }
 }
 
 /// The grid line shown at a viewport row.
 fn viewport_line(row: usize, display_offset: usize) -> Line {
     Line(row as i32 - display_offset as i32)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Bytes at the end of `input` that could be the start of `prefix`.
+fn partial_suffix(input: &[u8], prefix: &[u8]) -> usize {
+    (1..prefix.len().min(input.len() + 1))
+        .rev()
+        .find(|&len| input.ends_with(&prefix[..len]))
+        .unwrap_or(0)
+}
+
+fn graphic_param(params: &str, name: &str) -> Option<usize> {
+    params
+        .split(',')
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))
+        .and_then(|value| value.parse().ok())
+        .filter(|&value| value > 0)
 }
 
 /// Clips a grid-coordinate selection to the viewport.
@@ -1222,6 +1421,54 @@ mod tests {
     }
 
     #[test]
+    fn a_graphic_inside_a_synchronized_update_anchors_below_the_text_before_it() {
+        let mut emulator = emulator(20, 10);
+        let svg = "<svg viewBox=\"0 0 1 1\"></svg>";
+        let osc = format!(
+            "\x1b]7771;kind=svg,cols=10,rows=2,more=0;{}\x1b\\",
+            STANDARD.encode(svg)
+        );
+        // The harness draws every update between `?2026h` and `?2026l`.
+        let output = format!("\x1b[?2026hone\r\ntwo\r\n{osc}\n\nafter\x1b[?2026l");
+        emulator.advance(output.as_bytes());
+
+        let snapshot = emulator.snapshot();
+        assert_eq!(snapshot.graphics.len(), 1);
+        assert_eq!(snapshot.graphics[0].row, 2);
+        assert_eq!(snapshot.row_text(4), "after");
+    }
+
+    #[test]
+    fn private_graphics_sequence_is_reassembled_and_removed_from_text() {
+        let mut emulator = emulator(20, 6);
+        let svg = r#"<svg viewBox="0 0 20 10"><path d="M0 0L20 10"/></svg>"#;
+        let encoded = STANDARD.encode(svg);
+        let split = encoded.len() / 2;
+        let first = format!(
+            "\x1b]7771;kind=svg,cols=10,rows=2,more=1;{}\x1b\\",
+            &encoded[..split]
+        );
+        let second = format!("\x1b]7771;more=0;{}\x1b\\\n\n", &encoded[split..]);
+        // Split both the private prefix and its string terminator across PTY reads.
+        emulator.advance(&first.as_bytes()[..4]);
+        emulator.advance(&first.as_bytes()[4..first.len() - 1]);
+        emulator.advance(&first.as_bytes()[first.len() - 1..]);
+        emulator.advance(second.as_bytes());
+
+        let snapshot = emulator.snapshot();
+        assert_eq!(snapshot.text().trim(), "");
+        assert_eq!(
+            snapshot.graphics,
+            vec![InlineGraphic {
+                row: 0,
+                cols: 10,
+                rows: 2,
+                svg: svg.to_owned(),
+            }]
+        );
+    }
+
+    #[test]
     fn cursor_position_and_visibility() {
         let mut emulator = emulator(10, 4);
         emulator.advance(b"ab\r\ncd");
@@ -1319,6 +1566,43 @@ mod tests {
     }
 
     #[test]
+    fn has_selection_matches_selected_text() {
+        let mut emulator = emulator(20, 2);
+        emulator.advance(b"hello world");
+        assert!(!emulator.has_selection());
+        // A click without a drag starts an empty selection.
+        emulator.start_selection(SelectionMode::Cell, ViewportPoint::new(0, 2), Side::Left);
+        assert!(!emulator.has_selection());
+        assert_eq!(emulator.selected_text(), None);
+        emulator.update_selection(ViewportPoint::new(0, 4), Side::Right);
+        assert!(emulator.has_selection());
+        assert!(emulator.selected_text().is_some());
+        emulator.clear_selection();
+        assert!(!emulator.has_selection());
+    }
+
+    #[test]
+    fn scrolling_bumps_generation_only_when_the_viewport_moves() {
+        let mut emulator = emulator(10, 2);
+        emulator.advance(b"a\r\nb\r\nc\r\nd\r\ne");
+        let generation = emulator.generation();
+        emulator.scroll_to_bottom();
+        emulator.scroll_page(0);
+        emulator.scroll_lines(-1);
+        assert_eq!(emulator.generation(), generation);
+        emulator.scroll_page(1);
+        assert!(emulator.display_offset() > 0);
+        assert!(emulator.generation() > generation);
+        let generation = emulator.generation();
+        emulator.scroll_to_top();
+        emulator.scroll_lines(1);
+        let at_top = emulator.generation();
+        assert!(at_top > generation);
+        emulator.scroll_to_top();
+        assert_eq!(emulator.generation(), at_top);
+    }
+
+    #[test]
     fn word_and_line_selection() {
         let mut emulator = emulator(30, 3);
         emulator.advance(b"cargo test --workspace\r\nsecond line");
@@ -1368,10 +1652,10 @@ mod tests {
     fn resize_changes_dimensions_and_generation() {
         let mut emulator = emulator(10, 2);
         let before = emulator.generation();
-        emulator.resize(40, 12, 9, 18);
+        emulator.resize(TermSize::new(40, 12, 9, 18));
         assert_eq!((emulator.cols(), emulator.rows()), (40, 12));
         assert!(emulator.generation() > before);
-        emulator.resize(0, 0, 9, 18);
+        emulator.resize(TermSize::new(0, 0, 9, 18));
         assert_eq!((emulator.cols(), emulator.rows()), (2, 1));
     }
 

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- xctx's app icon: the x of xctx made of two crossing leaves on a sunrise tile. `mise run icon` renders it
+       into macos/xctx.icns. The tile follows Apple's icon grid: 824 px with a 100 px margin. -->
+  <defs>
+    <linearGradient id="sunrise" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffb38a"/>
+      <stop offset="1" stop-color="#ffe07a"/>
+    </linearGradient>
+    <linearGradient id="leafA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="1" stop-color="#15803d"/>
+    </linearGradient>
+    <linearGradient id="leafB" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sunrise)"/>
+  <!-- each leaf points up before it is turned, curving slightly; its vein follows the curve -->
+  <g transform="translate(512 512) rotate(-45)">
+    <path d="M0,-300 Q200,0 0,300 Q-100,0 0,-300 Z" fill="url(#leafB)"/>
+    <path d="M0,-230 Q25,0 0,230" fill="none" stroke="#ffffff" stroke-opacity="0.6" stroke-width="12"
+          stroke-linecap="round"/>
+  </g>
+  <g transform="translate(512 512) rotate(45)">
+    <path d="M0,-300 Q200,0 0,300 Q-100,0 0,-300 Z" fill="url(#leafA)"/>
+    <path d="M0,-230 Q25,0 0,230" fill="none" stroke="#ffffff" stroke-opacity="0.6" stroke-width="12"
+          stroke-linecap="round"/>
+  </g>
+</svg>

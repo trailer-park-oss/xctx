@@ -1,24 +1,18 @@
 #!/usr/bin/env sh
 #MISE description="Assemble release build into xctx.app bundle"
-#MISE depends=["build"]
+#MISE depends=["build", "tools", "harness"]
 set -eu
 
 APP="xctx.app"
 BIN_DIR="target/release"
 BUNDLE_ID="dev.xctx.app"
 DISPLAY_NAME="xctx"
-if [ "${1:-}" = "--dev" ]; then
-    APP="target/debug/xctx-dev.app"
-    BIN_DIR="target/debug"
-    BUNDLE_ID="dev.xctx.app.debug"
-    DISPLAY_NAME="xctx Dev"
-fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/xctx" "$APP/Contents/MacOS/xctx"
-# Panes find xctx-ctl next to the app's executable.
-cp "$BIN_DIR/xctx-ctl" "$APP/Contents/MacOS/xctx-ctl"
+cp -R shell "$APP/Contents/Resources/shell"
+cp macos/xctx.icns "$APP/Contents/Resources/xctx.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -29,26 +23,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>$DISPLAY_NAME</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleExecutable</key><string>xctx</string>
+    <key>CFBundleIconFile</key><string>xctx</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSMicrophoneUsageDescription</key><string>Turn your speech into text when you click the microphone. Audio is processed on this Mac.</string>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
-</dict>
-</plist>
-EOF
-
-ENTITLEMENTS="$(mktemp)"
-trap 'rm -f "$ENTITLEMENTS"' EXIT
-cat > "$ENTITLEMENTS" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.device.audio-input</key><true/>
 </dict>
 </plist>
 EOF
@@ -56,13 +38,22 @@ EOF
 # XCTX_SIGN_IDENTITY names the signing identity (a "Developer ID Application: ..." name or SHA-1 from
 # `security find-identity -v -p codesigning`). Unset, the app is signed ad hoc, which only runs on this Mac.
 IDENTITY="${XCTX_SIGN_IDENTITY:--}"
+
+# The bundled command-line tools are programs of their own, so each is signed the same way as the app.
+for tool in "$APP"/Contents/Resources/shell/bin/*; do
+    [ -f "$tool" ] && file "$tool" | grep -q "Mach-O" || continue
+    if [ "$IDENTITY" = "-" ]; then
+        codesign --force --sign - "$tool" >/dev/null 2>&1 || true
+    else
+        codesign --force --options runtime --timestamp --sign "$IDENTITY" "$tool"
+    fi
+done
+
 if [ "$IDENTITY" = "-" ]; then
-    codesign --force --entitlements "$ENTITLEMENTS" --sign - "$APP" >/dev/null 2>&1 || true
+    codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 else
-    # Hardened runtime and a secure timestamp are what notarization requires. Sign the helper first, then the
-    # bundle, so the bundle's seal covers an already-signed binary.
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP/Contents/MacOS/xctx-ctl"
-    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
+    # Hardened runtime and a secure timestamp are what notarization requires.
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
     codesign --verify --strict --verbose=2 "$APP"
 fi
 echo "built $(pwd)/$APP"

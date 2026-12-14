@@ -3,7 +3,7 @@
 //!
 //! All `gpui-component` primitives (dialogs, sheets, popovers, selects, menus, inputs, diffs,
 //! rich Markdown `TextView`, tables, trees, scrollbars, tooltips, notifications, etc.) are
-//! re-exported via [`gpui_component`] so both `xctx` and `xctx-omp-view` share one themed toolkit.
+//! re-exported via [`gpui_component`] so the app and the UI crate share one themed toolkit.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use gpui::{App, AssetSource, Hsla, Result, SharedString, WindowAppearance, px, transparent_black};
 pub use gpui_component;
 use gpui_component::ThemeMode;
-pub use gpui_component::scroll::{ScrollableElement, Scrollbar, ScrollbarAxis};
 
 use crate::icon::UiAssets;
 use crate::theme::Theme;
@@ -57,7 +56,7 @@ pub fn init_kit(cx: &mut App) {
 }
 
 /// Whether `theme` is a dark theme (based on its `surface` luminance).
-pub fn is_dark_theme(theme: &Theme) -> bool {
+fn is_dark_theme(theme: &Theme) -> bool {
     theme.surface.l < 0.5
 }
 

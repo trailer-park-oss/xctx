@@ -1,0 +1,37 @@
+#!/bin/sh
+# Installs Homebrew, if it is missing, and then every tool in shell/Brewfile. xctx runs it in a pane (command
+# palette: "Install recommended tools"), so the output and any password prompt are in front of the user.
+set -eu
+
+dir=$(cd "$(dirname "$0")/.." && pwd)
+
+pause() {
+  printf '\nPress Enter to close.'
+  read -r _ || true
+}
+trap pause EXIT
+
+# A `brew` already on the PATH wins; otherwise Homebrew's usual install locations are tried.
+find_brew() {
+  if command -v brew >/dev/null 2>&1; then
+    return 0
+  fi
+  for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$brew" ]; then
+      eval "$("$brew" shellenv)"
+      return 0
+    fi
+  done
+  command -v brew >/dev/null 2>&1
+}
+
+if ! find_brew; then
+  echo "Homebrew is not installed. Installing it now (https://brew.sh); it may ask for your password."
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  find_brew
+fi
+
+echo "Installing the tools in $dir/Brewfile ..."
+brew bundle --file="$dir/Brewfile"
+echo
+echo "Done. Open a new tab to use them."

@@ -1,0 +1,44 @@
+#!/usr/bin/env sh
+#MISE description="Build xctx-harness, the coding agent that ships inside xctx.app, from its latest main into shell/bin/harness"
+#
+# The harness has no release archives, so it is built from source, always from the newest commit on main. The
+# checkout and its cargo build live in target/xctx-harness, so a rebuild reuses them, and nothing is built when
+# shell/bin/harness already comes from that commit. Offline, an existing build is kept.
+set -eu
+
+HARNESS_REPO="https://github.com/trailer-park-oss/xctx-harness.git"
+
+cd "$(dirname "$0")/.."
+bin=shell/bin
+src=target/xctx-harness
+mkdir -p "$bin" target
+
+if ! rev=$(git ls-remote "$HARNESS_REPO" refs/heads/main | cut -f1) || [ -z "$rev" ]; then
+    if [ -x "$bin/harness" ]; then
+        echo "harness: cannot reach $HARNESS_REPO; keeping the build from $(cat "$bin/.harness.rev" 2>/dev/null)" >&2
+        exit 0
+    fi
+    echo "harness: cannot reach $HARNESS_REPO and there is no earlier build" >&2
+    exit 1
+fi
+
+if [ -x "$bin/harness" ] && [ "$(cat "$bin/.harness.rev" 2>/dev/null)" = "$rev" ]; then
+    echo "harness: up to date ($rev)"
+    exit 0
+fi
+
+if [ ! -d "$src/.git" ]; then
+    rm -rf "$src"
+    git init -q "$src"
+    git -C "$src" remote add origin "$HARNESS_REPO"
+fi
+echo "harness: fetching main ($rev)"
+git -C "$src" fetch -q --depth 1 origin "$rev"
+git -C "$src" checkout -q --force FETCH_HEAD
+
+echo "harness: building"
+cargo build --release --locked --manifest-path "$src/Cargo.toml" -p harness
+
+install -m 755 "$src/target/release/harness" "$bin/harness"
+echo "$rev" >"$bin/.harness.rev"
+echo "harness: installed ($rev)"

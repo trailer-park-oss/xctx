@@ -1,0 +1,12 @@
+# The command-line tools that ship inside xctx.app, for Apple silicon. `mise run tools` downloads each archive,
+# checks its SHA-256 (GitHub's published digest for the release asset), and puts the program in shell/bin and its
+# licence in shell/licenses. Columns: name, archive URL, archive SHA-256, the program's path inside the archive,
+# and, only when the archive has no licence file, a URL for the licence text. To update a tool, change its
+# URL and hash here.
+fzf      https://github.com/junegunn/fzf/releases/download/v0.75.0/fzf-0.75.0-darwin_arm64.tar.gz                         1e76698eb481436e42119bea6aa6e2bd9552ff090789d769c286e3c3a4e0ded6  fzf       https://raw.githubusercontent.com/junegunn/fzf/v0.75.0/LICENSE
+starship https://github.com/starship/starship/releases/download/v1.27.0/starship-aarch64-apple-darwin.tar.gz               5362da8cb2928f98f3ce0ffda697cf0f8de70081db000dae316d6d3a404f6cf0  starship  https://raw.githubusercontent.com/starship/starship/v1.27.0/LICENSE
+zoxide   https://github.com/ajeetdsouza/zoxide/releases/download/v0.11.0/zoxide-0.11.0-aarch64-apple-darwin.tar.gz         9839424d03dd917b1042f5a2382d23f8681d190542a3983c81a653265db3b1a8  zoxide
+lsd      https://github.com/lsd-rs/lsd/releases/download/v1.2.0/lsd-v1.2.0-aarch64-apple-darwin.tar.gz                    9e34a5d392ff913302098aad0543dafa1883c531eaf229b82f086c3fca675e3e  lsd-v1.2.0-aarch64-apple-darwin/lsd
+bat      https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-aarch64-apple-darwin.tar.gz                 3bd50d70e1a2c52c57b4ffaaee3113595ec970604bf1b4e2e0992e3e1752c23b  bat-v0.27.0-aarch64-apple-darwin/bat
+delta    https://github.com/dandavison/delta/releases/download/0.23.0/delta-0.23.0-aarch64-apple-darwin.tar.gz            59d7c09bf77d0e7c16de6a763401192a0fb21d72f76d037caa75493fbbfa751e  delta-0.23.0-aarch64-apple-darwin/delta
+lazygit  https://github.com/jesseduffield/lazygit/releases/download/v0.67.0/lazygit_0.67.0_darwin_arm64.tar.gz           aa022063125f758ba32acde9f983d86cf61ed29251bc591e15c663ff9db97f08  lazygit

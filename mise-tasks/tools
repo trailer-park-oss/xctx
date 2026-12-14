@@ -1,0 +1,42 @@
+#!/usr/bin/env sh
+#MISE description="Download the command-line tools that ship inside xctx.app (shell/tools.txt) into shell/bin"
+#
+# Each archive is checked against the SHA-256 pinned in shell/tools.txt before anything is unpacked, and a tool
+# whose pinned hash matches what is already in shell/bin is not downloaded again.
+set -eu
+
+cd "$(dirname "$0")/.."
+manifest=shell/tools.txt
+bin=shell/bin
+licenses=shell/licenses
+mkdir -p "$bin" "$licenses"
+
+while read -r name url sha member licence_url; do
+    case "$name" in '' | '#'*) continue ;; esac
+
+    if [ -x "$bin/$name" ] && [ "$(cat "$bin/.$name.sha256" 2>/dev/null)" = "$sha" ]; then
+        echo "$name: up to date"
+        continue
+    fi
+
+    work=$(mktemp -d)
+    echo "$name: downloading"
+    curl -fsSL --retry 3 -o "$work/archive.tar.gz" "$url"
+    got=$(shasum -a 256 "$work/archive.tar.gz" | cut -d' ' -f1)
+    if [ "$got" != "$sha" ]; then
+        echo "$name: checksum mismatch: expected $sha, got $got" >&2
+        exit 1
+    fi
+    mkdir "$work/unpacked"
+    tar -xzf "$work/archive.tar.gz" -C "$work/unpacked"
+
+    install -m 755 "$work/unpacked/$member" "$bin/$name"
+    mkdir -p "$licenses/$name"
+    find "$work/unpacked" -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -not -path '*/man/*' \
+        -exec cp {} "$licenses/$name/" \;
+    if [ -n "${licence_url:-}" ]; then
+        curl -fsSL --retry 3 -o "$licenses/$name/LICENSE" "$licence_url"
+    fi
+    echo "$sha" >"$bin/.$name.sha256"
+    echo "$name: installed"
+done <"$manifest"

@@ -1,0 +1,42 @@
+#!/usr/bin/env sh
+#MISE description="Render the app icon (macos/xctx.svg) into macos/xctx.icns"
+#
+# Run it after changing the SVG and commit both files; `mise run bundle` only copies the .icns. AppKit draws the
+# SVG at each size the iconset needs, and iconutil packs them.
+set -eu
+
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+set="$work/xctx.iconset"
+mkdir "$set"
+
+cat >"$work/render.swift" <<'SWIFT'
+import AppKit
+
+let args = CommandLine.arguments
+guard let image = NSImage(contentsOfFile: args[1]) else {
+    FileHandle.standardError.write("cannot read \(args[1])\n".data(using: .utf8)!)
+    exit(1)
+}
+for (name, pixels) in [
+    ("16x16", 16), ("16x16@2x", 32), ("32x32", 32), ("32x32@2x", 64), ("128x128", 128),
+    ("128x128@2x", 256), ("256x256", 256), ("256x256@2x", 512), ("512x512", 512), ("512x512@2x", 1024),
+] {
+    let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
+    NSGraphicsContext.restoreGraphicsState()
+    try! rep.representation(using: .png, properties: [:])!
+        .write(to: URL(fileURLWithPath: "\(args[2])/icon_\(name).png"))
+}
+SWIFT
+
+swift "$work/render.swift" macos/xctx.svg "$set"
+iconutil -c icns -o macos/xctx.icns "$set"
+cp "$set/icon_512x512@2x.png" "$work/preview.png"
+echo "wrote macos/xctx.icns"

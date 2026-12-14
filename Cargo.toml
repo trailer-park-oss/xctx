@@ -9,8 +9,3 @@ version = "0.1.0"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-# Dictation verifies its model and helper before each recording. Unoptimized
-# SHA-256 adds seconds of latency to the debug app's microphone startup.
-[profile.dev.package.sha2]
-opt-level = 3

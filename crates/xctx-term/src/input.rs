@@ -151,13 +151,15 @@ impl KeyEvent {
     }
 
     /// Sets the typed text.
-    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
     }
 
     /// Sets press, repeat or release.
-    pub fn with_kind(mut self, kind: KeyEventKind) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_kind(mut self, kind: KeyEventKind) -> Self {
         self.kind = kind;
         self
     }

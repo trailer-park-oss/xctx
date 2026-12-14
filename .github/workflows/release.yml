@@ -84,29 +84,6 @@ jobs:
             --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" \
             --keychain "$XCTX_KEYCHAIN"
 
-      - name: Build, sign and notarize the optional dictation worker
-        if: github.ref_type == 'tag' || inputs.tag != ''
-        env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
-          mise run speech-worker
-          worker=xctx-speech-worker-macos-arm64
-          cp target/release/xctx-speech-worker "$worker"
-          codesign --force --options runtime --timestamp --sign "$XCTX_SIGN_IDENTITY" "$worker"
-          codesign --verify --strict "$worker"
-          ditto -c -k --keepParent "$worker" "$RUNNER_TEMP/speech-worker.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/speech-worker.zip" \
-            --keychain-profile xctx-notary --wait
-          {
-            printf 'XCTX_SPEECH_WORKER_URL=%s/%s/releases/download/%s/%s\n' \
-              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$TAG" "$worker"
-            printf 'XCTX_SPEECH_WORKER_SHA256=%s\n' "$(shasum -a 256 "$worker" | cut -d ' ' -f 1)"
-            printf 'XCTX_SPEECH_WORKER_BYTES=%s\n' "$(stat -f %z "$worker")"
-          } >> "$GITHUB_ENV"
-
       - name: Build, sign and notarize xctx.dmg
         env:
           XCTX_NOTARY_PROFILE: xctx-notary
@@ -119,13 +96,6 @@ jobs:
         with:
           name: xctx-macos-arm64-dmg
           path: xctx-macos-arm64.dmg
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag' || inputs.tag != ''
-        with:
-          name: xctx-speech-worker-macos-arm64
-          path: xctx-speech-worker-macos-arm64
           if-no-files-found: error
 
       - name: Remove the temporary keychain
@@ -146,9 +116,6 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: xctx-macos-arm64-dmg
-      - uses: actions/download-artifact@v8
-        with:
-          name: xctx-speech-worker-macos-arm64
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -158,7 +125,7 @@ jobs:
           set -euo pipefail
           prerelease=""
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" xctx-macos-arm64.dmg xctx-speech-worker-macos-arm64 \
+          gh release create "$TAG" xctx-macos-arm64.dmg \
             --target "$GITHUB_SHA" \
             --title "xctx $TAG" \
             --generate-notes \
