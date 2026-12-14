@@ -282,7 +282,24 @@
     return out === undefined ? 'null' : out;
   };
 
-  const actions = { snapshot, click, hover, fill, type: typeText, press: pressKey, scroll, wait: waitFor, console: consoleLog, network };
+  // Where an element is, for an engine that sends real mouse events: its centre in the viewport after scrolling
+  // it into view, or what is at a given point. `obstructedBy` is set when something else covers the element.
+  const locate = async ({ uid, x, y }) => {
+    if (uid !== undefined && uid !== null) {
+      const el = element(uid);
+      const [cx, cy] = center(el);
+      await sleep(30);
+      const [fx, fy] = center(el);
+      const top = document.elementFromPoint(fx, fy);
+      return { x: fx, y: fy, clicked: describe(el), obstructedBy: top && !el.contains(top) && !top.contains(el) ? describe(top) : null };
+    }
+    const el = document.elementFromPoint(x, y);
+    if (!el) throw new Error(`nothing at ${x},${y} (viewport is ${innerWidth}x${innerHeight})`);
+    return { x, y, clicked: describe(el), obstructedBy: null };
+  };
+  const focusElement = async ({ uid }) => { const el = element(uid); el.focus({ preventScroll: true }); return { focused: describe(el) }; };
+
+  const actions = { snapshot, click, hover, fill, type: typeText, press: pressKey, scroll, wait: waitFor, console: consoleLog, network, locate, focus: focusElement };
   window.__xctx = {
     serialize,
     async call(name, args) {

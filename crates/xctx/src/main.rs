@@ -4,6 +4,7 @@
 mod agent_browser;
 mod browser;
 mod control;
+mod engine;
 mod keymap;
 mod logo;
 mod tabs;
@@ -22,10 +23,30 @@ use crate::keymap::{Quit, bind_keys};
 use crate::workspace::Workspace;
 
 fn main() {
+    // Chromium's framework is loaded before anything else; without the app bundle that holds it (a bare
+    // `cargo run`), the browser pane reports that it is unavailable.
+    #[cfg(feature = "chromium")]
+    if !xctx_chromium::load_framework() {
+        eprintln!("xctx: Chromium is not in this build's app bundle; run scripts/chromium-dev.sh");
+    }
     gpui_platform::application()
         .with_assets(KitAssets)
         .run(|cx: &mut App| {
             cx.set_global(Theme::dark());
+            // Chromium starts once GPUI has made its application, and then runs from this loop.
+            #[cfg(feature = "chromium")]
+            if let Err(e) = xctx_chromium::start() {
+                eprintln!("xctx: Chromium did not start: {e}");
+            } else if xctx_chromium::available() {
+                let exec = cx.background_executor().clone();
+                cx.spawn(async move |_| {
+                    loop {
+                        exec.timer(std::time::Duration::from_millis(4)).await;
+                        xctx_chromium::pump();
+                    }
+                })
+                .detach();
+            }
             init_kit(cx);
             bind_keys(cx);
             xctx_term_view::bind_keys(cx);

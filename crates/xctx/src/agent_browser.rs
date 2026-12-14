@@ -10,12 +10,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use crate::engine::WebView;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::future::{Either, select};
 use gpui::{BackgroundExecutor, Context, Window};
 use serde_json::{Value, json};
 use xctx_layout::{PaneId, SplitAxis};
-use xctx_web_view::WebView;
 
 use crate::control::Request;
 use crate::workspace::{PaneBody, PaneKindChoice, Workspace};
