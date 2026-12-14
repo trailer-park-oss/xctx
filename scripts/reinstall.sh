@@ -1,9 +1,15 @@
 #!/bin/sh
-# Rebuild xctx from the branch checked out in the xctx repo (not origin/main),
-# build the local xctx-harness working tree, and install both into /Applications/xctx.app.
+# Rebuild xctx and xctx-harness from their latest main and install both into /Applications/xctx.app.
+#
+# By default each repo is switched to main and fast-forwarded to origin/main first. A repo with uncommitted
+# changes is never touched: the script stops and says so.
 #
 # Usage:
 #   scripts/reinstall.sh [--no-pull] [--no-open]
+#
+#   --no-pull  build exactly what is checked out in both repos now (a feature branch, local changes), with no
+#              git commands run
+#   --no-open  install but do not launch the app
 #
 # Overrides: XCTX_DIR, HARNESS_DIR, INSTALL_APP
 set -eu
@@ -34,19 +40,30 @@ done
     exit 1
 }
 
-cd "$XCTX_DIR"
-branch=$(git branch --show-current)
-[ -n "$branch" ] || {
-    echo "xctx is in detached HEAD; check out your branch first" >&2
-    exit 1
+# Put the repo in $1 (named $2) on main, at origin/main. Refuses a repo with uncommitted changes to tracked files.
+sync_main() {
+    dir=$1
+    name=$2
+    if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+        echo "$name: uncommitted changes in $dir; commit or stash them, or pass --no-pull to build as is" >&2
+        exit 1
+    fi
+    git -C "$dir" fetch --quiet origin main
+    git -C "$dir" checkout --quiet main
+    git -C "$dir" merge --ff-only --quiet origin/main
+    echo "$name: main at $(git -C "$dir" rev-parse --short HEAD)"
 }
-echo "xctx: $branch at $(git rev-parse --short HEAD) ($XCTX_DIR)"
 
 if [ "$pull" -eq 1 ]; then
-    git pull --ff-only
-    echo "xctx: now $(git rev-parse --short HEAD)"
+    sync_main "$XCTX_DIR" xctx
+    sync_main "$HARNESS_DIR" harness
+else
+    echo "xctx: $(git -C "$XCTX_DIR" branch --show-current) at $(git -C "$XCTX_DIR" rev-parse --short HEAD) (not pulled)"
+    echo "harness: $(git -C "$HARNESS_DIR" branch --show-current) at $(git -C "$HARNESS_DIR" rev-parse --short HEAD) (not pulled)"
 fi
 
+cd "$XCTX_DIR"
+branch=$(git branch --show-current)
 mise run build
 mise run tools
 
