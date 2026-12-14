@@ -8160,6 +8160,7 @@ dependencies = [
 name = "xctx"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "gpui-pre",
  "gpui-pre-platform",
@@ -8167,6 +8168,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "xctx-browser",
  "xctx-core",
  "xctx-import",
  "xctx-layout",
@@ -8269,6 +8271,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
  "raw-window-handle",
+ "serde_json",
  "xctx-browser",
 ]
 

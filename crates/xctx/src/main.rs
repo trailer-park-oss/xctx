@@ -1,7 +1,9 @@
 //! xctx: a native macOS terminal multiplexer. One window holds tabs; each tab is a tree of split panes, each
 //! running a shell.
 
+mod agent_browser;
 mod browser;
+mod control;
 mod keymap;
 mod logo;
 mod tabs;
