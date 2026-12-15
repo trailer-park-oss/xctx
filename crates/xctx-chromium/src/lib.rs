@@ -34,7 +34,7 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use xctx_browser::{BrowserError, Result, user_may_open};
+use xctx_browser::{BrowserError, Result, app_may_open};
 
 use geometry::{Frame, host_frame};
 
@@ -385,7 +385,8 @@ impl WebView {
 
     /// Starts loading `url`. Fails for a URL the user's browsing may not open.
     pub fn load(&self, url: &str) -> Result<()> {
-        user_may_open(url)?;
+        // Local files are the app's own previews of a file the user clicked.
+        app_may_open(url)?;
         let browser = self.browser()?;
         if !self.inner.shared.ready.get() {
             *self.inner.shared.waiting.borrow_mut() = Some(url.to_owned());

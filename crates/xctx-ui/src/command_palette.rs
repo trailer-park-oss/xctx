@@ -67,6 +67,10 @@ pub struct CommandPalette {
     recents: Recents,
     open: bool,
     scroll: UniformListScrollHandle,
+    /// Where the pointer was last seen over the list. A row takes the selection only when the
+    /// pointer really moves onto it, so a list scrolling under a resting pointer (or opening
+    /// beneath it) never steals the keyboard's selection.
+    pointer: Option<gpui::Point<gpui::Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +115,7 @@ impl CommandPalette {
             recents: Recents::default(),
             open: false,
             scroll: UniformListScrollHandle::new(),
+            pointer: None,
             _subscriptions: subscriptions,
         }
     }
@@ -123,6 +128,7 @@ impl CommandPalette {
         self.input.update(cx, |input, cx| input.clear(cx));
         self.refresh();
         self.open = true;
+        self.pointer = None;
         let handle = self.input.focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -264,8 +270,10 @@ impl CommandPalette {
             .cursor_pointer()
             .when(selected, |row| row.child(fill))
             .text_color(theme.text)
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
+            .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                let moved = this.pointer.is_some_and(|last| last != event.position);
+                this.pointer = Some(event.position);
+                if moved {
                     this.select(index, cx);
                 }
             }))

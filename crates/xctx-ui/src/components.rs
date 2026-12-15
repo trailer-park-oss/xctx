@@ -92,6 +92,8 @@ pub enum ButtonSize {
     /// The bar and dialog button (24px high).
     #[default]
     Regular,
+    /// A title bar or toolbar button, such as the new tab button (28px high, the height of a tab).
+    Toolbar,
 }
 
 impl ButtonSize {
@@ -100,6 +102,7 @@ impl ButtonSize {
         match self {
             Self::Compact => px(18.0),
             Self::Regular => px(24.0),
+            Self::Toolbar => px(28.0),
         }
     }
 
@@ -108,6 +111,7 @@ impl ButtonSize {
         match self {
             Self::Compact => px(4.0),
             Self::Regular => Theme::SPACE_2,
+            Self::Toolbar => Theme::SPACE_2 + px(2.0),
         }
     }
 
@@ -116,6 +120,7 @@ impl ButtonSize {
         match self {
             Self::Compact => Theme::TEXT_XS,
             Self::Regular => Theme::TEXT_SM,
+            Self::Toolbar => Theme::TEXT_MD,
         }
     }
 }
@@ -127,6 +132,7 @@ pub struct Button {
     label: SharedString,
     icon: Option<IconName>,
     tooltip: Option<SharedString>,
+    tooltip_keys: Option<SharedString>,
     variant: ButtonVariant,
     size: ButtonSize,
     selected: bool,
@@ -144,6 +150,7 @@ impl Button {
             label: label.into(),
             icon: None,
             tooltip: None,
+            tooltip_keys: None,
             variant: ButtonVariant::default(),
             size: ButtonSize::default(),
             selected: false,
@@ -212,6 +219,18 @@ impl Button {
         self.tooltip = Some(text.into());
         self
     }
+
+    /// Show `label` in a tooltip with `keys` (the key chord that does the same, such as `⌘T`) after it in the
+    /// quieter key colour, the way macOS menus show shortcuts. No keys shows just the label.
+    pub fn tooltip_with_keys(
+        mut self,
+        label: impl Into<SharedString>,
+        keys: Option<impl Into<SharedString>>,
+    ) -> Self {
+        self.tooltip = Some(label.into());
+        self.tooltip_keys = keys.map(Into::into);
+        self
+    }
 }
 
 impl RenderOnce for Button {
@@ -230,11 +249,17 @@ impl RenderOnce for Button {
         };
         let icon_size = match self.size {
             ButtonSize::Compact => IconSize::Xs,
-            ButtonSize::Regular => IconSize::Sm,
+            ButtonSize::Regular | ButtonSize::Toolbar => IconSize::Sm,
+        };
+        let radius = if self.size == ButtonSize::Toolbar && !self.rounded_full {
+            Theme::RADIUS_MD
+        } else {
+            radius
         };
         let icon_only = self.icon.is_some() && self.label.is_empty();
-        let mut button = div()
-            .id(self.id)
+        // The drawn button; a hit target around it (below) takes the pointer.
+        let mut face = div()
+            .id("face")
             .flex()
             .flex_none()
             .items_center()
@@ -242,7 +267,7 @@ impl RenderOnce for Button {
             .gap(Theme::SPACE_1 + px(2.0))
             .h(self.size.height())
             .min_w(self.size.height())
-            .when(!icon_only, |button| button.px(self.size.padding_x()))
+            .when(!icon_only, |face| face.px(self.size.padding_x()))
             .rounded(radius)
             .border_1()
             .border_color(colors.border)
@@ -255,24 +280,45 @@ impl RenderOnce for Button {
                 self.icon
                     .map(|icon| Icon::new(icon).size(icon_size).color(colors.fg)),
             )
-            .when(!self.label.is_empty(), |button| button.child(self.label));
+            .when(!self.label.is_empty(), |face| face.child(self.label));
+        // A button smaller than 24pt still takes a 24pt target: the target overhangs it by
+        // negative margins, so the layout is exactly the drawn button's.
+        let overhang = ((MIN_HIT_TARGET - self.size.height()) / 2.0).max(px(0.0));
+        let mut button = div()
+            .id(self.id)
+            .group(BUTTON_GROUP)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .p(overhang)
+            .m(-overhang);
         if let Some(text) = self.tooltip {
-            button = button.tooltip(move |_, cx| Tooltip::view(text.clone(), cx));
+            let keys = self.tooltip_keys;
+            button =
+                button.tooltip(move |_, cx| Tooltip::with_keys(text.clone(), keys.clone(), cx));
         }
         if let Some(selector) = self.selector {
             button = button.debug_selector(|| selector);
         }
         if self.disabled {
-            button = button.opacity(0.45);
+            face = face.opacity(0.45);
         } else {
             let hover_bg = colors.bg_hover;
             let glow = colors.border;
-            button = button.cursor_pointer().hover(move |style| {
-                // Hover lifts the fill and adds a faint glow in the variant's border colour.
-                style
-                    .bg(hover_bg)
-                    .shadow(vec![Theme::glow(glow.opacity(0.35), 0.8)])
-            });
+            // The arrow, as on every macOS control: the pointing hand is for links.
+            button = button.cursor_default();
+            face = face
+                .group_hover(BUTTON_GROUP, move |style| {
+                    // Hover lifts the fill and adds a faint glow in the variant's border colour.
+                    style
+                        .bg(hover_bg)
+                        .shadow(vec![Theme::glow(glow.opacity(0.35), 0.8)])
+                })
+                // Pressed reads darker than hovered, as a macOS button does under the mouse.
+                .group_active(BUTTON_GROUP, move |style| {
+                    style.bg(hover_bg.opacity(1.6)).shadow(Vec::new())
+                });
             if let Some(handler) = self.on_click {
                 button = button.on_click(move |event, window, cx| {
                     cx.stop_propagation();
@@ -280,19 +326,37 @@ impl RenderOnce for Button {
                 });
             }
         }
-        button
+        button.child(face)
     }
 }
+
+/// The smallest target a button takes the pointer over, the macOS minimum for a control.
+pub const MIN_HIT_TARGET: Pixels = px(24.0);
+
+/// The group a [`Button`]'s hit target names, so its face lights while the target is hovered.
+const BUTTON_GROUP: &str = "xctx-button";
 
 /// The small label shown over a control while the mouse rests on it ([`Button::tooltip`]).
 pub struct Tooltip {
     text: SharedString,
+    keys: Option<SharedString>,
 }
 
 impl Tooltip {
-    /// A tooltip view showing `text`, for GPUI's `.tooltip(..)` on any interactive element.
+    /// A tooltip view showing `text`, for GPUI's `.tooltip(..)` on any interactive element. GPUI shows it after
+    /// the pointer rests for half a second.
     pub fn view(text: impl Into<SharedString>, cx: &mut App) -> gpui::AnyView {
-        cx.new(|_| Self { text: text.into() }).into()
+        Self::with_keys(text, None::<SharedString>, cx)
+    }
+
+    /// A tooltip showing `text` and, after it in the quieter key colour, `keys` (such as `⌘T`).
+    pub fn with_keys(
+        text: impl Into<SharedString>,
+        keys: Option<impl Into<SharedString>>,
+        cx: &mut App,
+    ) -> gpui::AnyView {
+        let (text, keys) = (text.into(), keys.map(Into::into));
+        cx.new(|_| Self { text, keys }).into()
     }
 }
 
@@ -307,9 +371,18 @@ impl gpui::Render for Tooltip {
             .border_color(theme.border_strong)
             .bg(theme.overlay)
             .shadow_md()
-            .text_size(Theme::TEXT_XS)
+            .flex()
+            .items_center()
+            .gap(Theme::SPACE_2)
+            .text_size(Theme::TEXT_SM)
             .text_color(theme.text)
+            .whitespace_nowrap()
             .child(self.text.clone())
+            .children(
+                self.keys
+                    .clone()
+                    .map(|keys| div().text_color(theme.text_subtle).child(keys)),
+            )
     }
 }
 
@@ -438,7 +511,11 @@ mod tests {
 
     #[test]
     fn sizes_grow() {
-        let sizes = [ButtonSize::Compact, ButtonSize::Regular];
+        let sizes = [
+            ButtonSize::Compact,
+            ButtonSize::Regular,
+            ButtonSize::Toolbar,
+        ];
         for pair in sizes.windows(2) {
             assert!(pair[0].height() < pair[1].height());
             assert!(pair[0].padding_x() < pair[1].padding_x());

@@ -26,6 +26,7 @@ pub use emulator::{
 pub use error::TermError;
 pub use harness::{
     HarnessCard, HarnessComposer, HarnessPicker, HarnessPickerItem, HarnessStatus, HarnessUiEvent,
+    HarnessWidget, HarnessWidgetItem, HarnessWidgetItemStatus, HarnessWidgetKind, HarnessWidgets,
 };
 pub use session::TerminalSession;
 pub use size::TermSize;

@@ -60,6 +60,8 @@ pub enum SelectionMode {
     Word,
     /// Whole lines at both ends (triple click).
     Line,
+    /// A rectangle of cells between the two corners (Option-drag).
+    Block,
 }
 
 /// Which half of a cell the pointer is over; decides whether that cell is included.
@@ -668,6 +670,7 @@ impl Emulator {
             SelectionMode::Cell => SelectionType::Simple,
             SelectionMode::Word => SelectionType::Semantic,
             SelectionMode::Line => SelectionType::Lines,
+            SelectionMode::Block => SelectionType::Block,
         };
         let point = self.grid_point(point);
         self.term.selection = Some(Selection::new(ty, point, side.into()));
@@ -703,6 +706,16 @@ impl Emulator {
     /// hard line ends become `\n`, and trailing spaces at each line end are removed.
     pub fn selected_text(&self) -> Option<String> {
         let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        if range.is_block {
+            let lines: Vec<String> = (range.start.line.0..=range.end.line.0)
+                .map(|line| {
+                    let start = Point::new(Line(line), range.start.column);
+                    let end = Point::new(Line(line), range.end.column);
+                    text_between(&self.term, start, end)
+                })
+                .collect();
+            return Some(lines.join("\n"));
+        }
         Some(text_between(&self.term, range.start, range.end))
     }
 
@@ -745,7 +758,19 @@ impl Emulator {
             .selection
             .as_ref()
             .and_then(|selection| selection.to_range(&self.term))
-            .and_then(|range| visible_span(range.start, range.end, display_offset, rows, cols));
+            .and_then(|range| {
+                let span = visible_span(range.start, range.end, display_offset, rows, cols)?;
+                if !range.is_block {
+                    return Some(span);
+                }
+                // Clipping a rectangle to the viewport keeps its columns.
+                let col = |c: usize| c.min(cols.saturating_sub(1));
+                Some(SelectionSpan {
+                    start: ViewportPoint::new(span.start.row, col(range.start.column.0)),
+                    end: ViewportPoint::new(span.end.row, col(range.end.column.0)),
+                    block: true,
+                })
+            });
         let graphics = self
             .graphics
             .iter()
@@ -910,7 +935,11 @@ fn visible_span(
     } else {
         ViewportPoint::new(end_row as usize, end.column.0)
     };
-    Some(SelectionSpan { start, end })
+    Some(SelectionSpan {
+        start,
+        end,
+        block: false,
+    })
 }
 
 /// Text between two grid points, inclusive, joining soft-wrapped rows.
@@ -1097,6 +1126,10 @@ fn classify_uri(uri: &str) -> TerminalLinkKind {
     if uri.starts_with("http://") || uri.starts_with("https://") {
         TerminalLinkKind::Url
     } else if let Some(rest) = uri.strip_prefix("file://") {
+        // A `#L42` (or `#L42C7`, `#L42-L50`) fragment names a line; a `#` in the path itself is
+        // percent-encoded, so the first raw one starts the fragment.
+        let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let (line, col) = parse_line_fragment(fragment);
         // file://host/path or file:///path
         let path = if let Some(stripped) = rest.strip_prefix('/') {
             format!("/{stripped}")
@@ -1106,14 +1139,24 @@ fn classify_uri(uri: &str) -> TerminalLinkKind {
             rest.to_owned()
         };
         let path = percent_decode_path(&path);
-        TerminalLinkKind::Path {
-            path,
-            line: None,
-            col: None,
-        }
+        TerminalLinkKind::Path { path, line, col }
     } else {
         TerminalLinkKind::Osc8
     }
+}
+
+/// The line and column of a `file://` fragment such as `L42`, `L42C7` or `L42-L50` (1-based).
+fn parse_line_fragment(fragment: &str) -> (Option<usize>, Option<usize>) {
+    let Some(rest) = fragment.strip_prefix('L') else {
+        return (None, None);
+    };
+    fn digits(s: &str) -> (Option<usize>, &str) {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        (s[..end].parse::<usize>().ok().filter(|&n| n > 0), &s[end..])
+    }
+    let (line, rest) = digits(rest);
+    let col = rest.strip_prefix('C').and_then(|rest| digits(rest).0);
+    (line, line.and(col))
 }
 
 fn percent_decode_path(input: &str) -> String {
@@ -1523,7 +1566,8 @@ mod tests {
             span,
             Some(SelectionSpan {
                 start: ViewportPoint::new(0, 6),
-                end: ViewportPoint::new(0, 10)
+                end: ViewportPoint::new(0, 10),
+                block: false,
             })
         );
     }
@@ -1635,7 +1679,8 @@ mod tests {
             span,
             Some(SelectionSpan {
                 start: ViewportPoint::new(0, 0),
-                end: ViewportPoint::new(0, 9)
+                end: ViewportPoint::new(0, 9),
+                block: false,
             })
         );
     }
@@ -1763,5 +1808,53 @@ mod tests {
                 end_col: 3,
             }]
         );
+    }
+
+    #[test]
+    fn file_uri_fragments_give_the_line_and_never_reach_the_path() {
+        assert_eq!(
+            classify_uri("file:///tmp/a%20b.rs#L42"),
+            TerminalLinkKind::Path {
+                path: "/tmp/a b.rs".into(),
+                line: Some(42),
+                col: None,
+            }
+        );
+        assert_eq!(
+            classify_uri("file://host/src/x.rs#L7C3"),
+            TerminalLinkKind::Path {
+                path: "/src/x.rs".into(),
+                line: Some(7),
+                col: Some(3),
+            }
+        );
+        assert_eq!(
+            classify_uri("file:///x.rs#L5-L9"),
+            TerminalLinkKind::Path {
+                path: "/x.rs".into(),
+                line: Some(5),
+                col: None,
+            }
+        );
+        assert_eq!(
+            classify_uri("file:///x%23y.md#intro"),
+            TerminalLinkKind::Path {
+                path: "/x#y.md".into(),
+                line: None,
+                col: None,
+            }
+        );
+    }
+
+    #[test]
+    fn block_selection_takes_the_same_columns_on_each_row() {
+        let mut emulator = emulator(20, 4);
+        emulator.advance(b"abcdefgh\r\n12345678\r\nABCDEFGH");
+        select(&mut emulator, SelectionMode::Block, (0, 2), (2, 4));
+        assert_eq!(emulator.selected_text().as_deref(), Some("cde\n345\nCDE"));
+        let span = emulator.snapshot().selection.expect("a visible span");
+        assert!(span.block);
+        assert!(span.contains(1, 3));
+        assert!(!span.contains(1, 6));
     }
 }

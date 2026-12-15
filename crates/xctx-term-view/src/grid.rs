@@ -351,6 +351,10 @@ pub fn selection_ranges(
     let last_row = span.end.row.min(rows - 1);
     (span.start.row..=last_row)
         .filter_map(|row| {
+            if span.block {
+                let end = (span.end.col + 1).min(cols);
+                return (span.start.col < end).then_some((row, span.start.col, end));
+            }
             let start = if row == span.start.row {
                 span.start.col
             } else {
@@ -593,6 +597,7 @@ mod tests {
         let span = SelectionSpan {
             start: ViewportPoint::new(1, 5),
             end: ViewportPoint::new(3, 2),
+            block: false,
         };
         assert_eq!(
             selection_ranges(&span, 10, 24),
@@ -601,8 +606,18 @@ mod tests {
         let single = SelectionSpan {
             start: ViewportPoint::new(0, 2),
             end: ViewportPoint::new(0, 4),
+            block: false,
         };
         assert_eq!(selection_ranges(&single, 10, 24), vec![(0, 2, 5)]);
+        let block = SelectionSpan {
+            start: ViewportPoint::new(1, 5),
+            end: ViewportPoint::new(3, 7),
+            block: true,
+        };
+        assert_eq!(
+            selection_ranges(&block, 10, 24),
+            vec![(1, 5, 8), (2, 5, 8), (3, 5, 8)]
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Draws an `xctx-layout` [`PaneTree`]: each visible pane in a frame with a header, draggable dividers between
-//! split panes, and drag and drop of panes (by their headers) and of tool dock items onto panes.
+//! Draws an `xctx-layout` [`PaneTree`]: each visible pane in a frame (with a slim header once the tree is split, see
+//! [`pane_header_shown`]), draggable dividers between split panes, and drag and drop of panes (by their headers) and
+//! of tool dock items onto panes.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -139,6 +140,31 @@ fn frame_step(last: Option<Instant>, now: Instant) -> f32 {
         None => FIRST_STEP_SECS,
     }
 }
+
+/// The height of the slim header a pane of a split shows (one with a [`PaneView::header`], such as a browser's
+/// address bar, keeps [`Theme::PANE_HEADER_HEIGHT`]).
+pub const PANE_HEADER_SLIM_HEIGHT: Pixels = px(24.0);
+
+/// Whether a pane shows a header row: only when its tab is split (`pane_count` panes in the tree, counting a
+/// zoomed-away one, so the zoom can be undone from it), or when it brings its own header content. A lone pane needs
+/// none, as its tab already names it.
+pub fn pane_header_shown(pane_count: usize, custom_header: bool) -> bool {
+    pane_count > 1 || custom_header
+}
+
+/// How tall the header of a pane is, from [`pane_header_shown`]'s inputs; zero when it shows none.
+pub fn pane_header_height(pane_count: usize, custom_header: bool) -> Pixels {
+    if custom_header {
+        Theme::PANE_HEADER_HEIGHT
+    } else if pane_header_shown(pane_count, custom_header) {
+        PANE_HEADER_SLIM_HEIGHT
+    } else {
+        px(0.0)
+    }
+}
+
+/// How strongly an unfocused pane of a split is veiled with the chrome colour, so the focused one stands out.
+const UNFOCUSED_VEIL_ALPHA: f32 = 0.22;
 
 /// The icon a pane header shows for `kind` when its [`PaneView::icon`] is not set.
 pub fn pane_kind_icon(kind: PaneKind) -> IconName {
@@ -458,7 +484,10 @@ impl SplitView {
                 } else {
                     IconName::Maximize
                 })
-                .tooltip("Zoom ⌘⇧Z")
+                .tooltip_with_keys(
+                    if zoomed { "Restore split" } else { "Zoom pane" },
+                    Some("⌘⇧Z"),
+                )
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Compact)
                 .selected(zoomed)
@@ -467,11 +496,16 @@ impl SplitView {
         let close = self.on_close.clone().map(|on_close| {
             Button::new(("pane-close", id.0), "")
                 .icon(IconName::Close)
-                .tooltip("Close ⌘W")
+                .tooltip_with_keys("Close pane", Some("⌘W"))
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Compact)
                 .on_click(move |_, window, cx| on_close(id, window, cx))
         });
+        let pane_count = self.tree.panes().len();
+        let show_header = pane_header_shown(pane_count, custom_header);
+        let header_height = pane_header_height(pane_count, custom_header);
+        let split = pane_count > 1;
+        let group = SharedString::from(format!("pane-frame-{}", id.0));
         let mut handle = div()
             .id(("pane-handle", id.0))
             .flex()
@@ -481,9 +515,21 @@ impl SplitView {
             .when(!custom_header, |handle| handle.flex_1().min_w_0())
             .h_full()
             .items_center()
-            .gap(Theme::SPACE_2)
+            .gap(Theme::SPACE_1 + px(2.0))
             .pl(Theme::SPACE_2)
-            .child(Icon::new(icon).size(IconSize::Sm).color(theme.text_muted))
+            .child(
+                Icon::new(icon)
+                    .size(if custom_header {
+                        IconSize::Sm
+                    } else {
+                        IconSize::Xs
+                    })
+                    .color(if focused && split {
+                        theme.accent
+                    } else {
+                        theme.text_subtle
+                    }),
+            )
             .when(!custom_header, |handle| {
                 handle.child(
                     div()
@@ -491,7 +537,11 @@ impl SplitView {
                         .min_w_0()
                         .truncate()
                         .text_size(Theme::TEXT_SM)
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(if focused {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if focused {
                             theme.text
                         } else {
@@ -514,19 +564,43 @@ impl SplitView {
                     None => SharedString::from("Pane"),
                 },
             };
-            handle = handle.cursor_grab().on_drag(dragged, |pane, _, _, cx| {
+            handle = handle.on_drag(dragged, |pane, _, _, cx| {
                 cx.new(|_| {
                     DragPreview::new(pane.icon, pane.title.clone()).detail(pane.detail.clone())
                 })
             });
         }
+        // The pane's own buttons stay out of the way until the pointer is over the pane (or the pane is zoomed,
+        // so the way back is always in sight).
+        let actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(Theme::SPACE_0_5)
+            .pl(Theme::SPACE_1)
+            .pr(Theme::SPACE_1)
+            .children(accessories)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(Theme::SPACE_0_5)
+                    .when(!zoomed && !custom_header, |buttons| {
+                        buttons
+                            .opacity(0.0)
+                            .group_hover(group.clone(), |style| style.opacity(1.0))
+                    })
+                    .children(zoom)
+                    .children(close),
+            );
         let header = div()
             .flex()
             .flex_none()
             .items_center()
-            .h(Theme::PANE_HEADER_HEIGHT)
-            .border_b_1()
-            .border_color(theme.border_subtle)
+            .h(header_height)
+            .when(custom_header, |header| {
+                header.border_b_1().border_color(theme.border_subtle)
+            })
             .child(handle)
             .children(header_content.map(|content| {
                 div()
@@ -538,20 +612,11 @@ impl SplitView {
                     .occlude()
                     .child(content)
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(Theme::SPACE_1)
-                    .pl(Theme::SPACE_1)
-                    .pr(Theme::SPACE_1)
-                    .children(accessories)
-                    .children(zoom)
-                    .children(close),
-            );
-        let header_height: f32 = Theme::PANE_HEADER_HEIGHT.into();
+            .child(actions);
+        let header_height: f32 = header_height.into();
+        let veiled = split && !focused && !zoomed;
         let frame = div()
+            .group(group)
             .flex()
             .flex_col()
             .w(px(pane.rect.width))
@@ -566,7 +631,7 @@ impl SplitView {
             })
             .bg(theme.surface)
             .overflow_hidden()
-            .child(header)
+            .when(show_header, |frame| frame.child(header))
             .child(
                 div().relative().flex_1().min_h_0().overflow_hidden().child(
                     div()
@@ -586,7 +651,20 @@ impl SplitView {
             .relative()
             .w(px(pane.rect.width))
             .h(px(pane.rect.height))
-            .child(frame);
+            .child(frame)
+            // An unfocused pane of a split is veiled, header and all, so the focused one stands out. The veil takes
+            // no mouse events, so a click or a hover still reaches the pane under it.
+            .when(veiled, |outer| {
+                outer.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .rounded(Theme::RADIUS_LG)
+                        .bg(theme.chrome.alpha(UNFOCUSED_VEIL_ALPHA)),
+                )
+            });
         if !enter {
             return outer.opacity(base_opacity).into_any_element();
         }
@@ -736,6 +814,9 @@ impl Dragged {
 struct ViewState {
     /// The divider being dragged; set and cleared by the divider's mouse listeners.
     divider: Cell<Option<SplitId>>,
+    /// Where on the dragged divider it was grabbed (the pointer less the divider's centre), so the divider keeps
+    /// that offset under the pointer instead of jumping to centre on it.
+    grab: Cell<(f32, f32)>,
     /// What is being dragged over the view, once a move has been seen during the drag; recorded by the panes'
     /// drag-move listeners and taken by the drop.
     dragged: RefCell<Option<Dragged>>,
@@ -1043,7 +1124,8 @@ impl Element for SplitView {
             .focus
             .retarget(focused.map(|pane| pane.id), reduced_motion);
         moving |= motion.focus.advance(dt, reduced_motion);
-        let ring = focused.map(|pane| {
+        // A lone pane needs no ring to say it has the focus.
+        let ring = focused.filter(|_| animated_panes.len() > 1).map(|pane| {
             let from = motion
                 .focus
                 .from
@@ -1350,6 +1432,7 @@ impl Element for SplitView {
 
         let state = prepaint.state.clone();
         let down_dividers = dividers.clone();
+        let down_resize = on_resize.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
@@ -1358,6 +1441,22 @@ impl Element for SplitView {
                 .iter()
                 .find(|(_, hitbox)| hitbox.is_hovered(window))
             {
+                if event.click_count >= 2 {
+                    // A double click evens the split out, as in Finder's column and Xcode's split views.
+                    state.divider.set(None);
+                    if (divider.ratio - 0.5).abs() > f32::EPSILON {
+                        down_resize(divider.split_id, 0.5, window, cx);
+                    }
+                    window.refresh();
+                    cx.stop_propagation();
+                    return;
+                }
+                let rect = divider.rect;
+                let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
+                state.grab.set((
+                    x - (rect.x + rect.width / 2.0),
+                    y - (rect.y + rect.height / 2.0),
+                ));
                 state.divider.set(Some(divider.split_id));
                 window.capture_pointer(hitbox.id);
                 window.refresh();
@@ -1393,7 +1492,11 @@ impl Element for SplitView {
             else {
                 return;
             };
-            let ratio = divider.ratio_at(event.position.x.into(), event.position.y.into());
+            let (grab_x, grab_y) = state.grab.get();
+            let ratio = divider.ratio_at(
+                f32::from(event.position.x) - grab_x,
+                f32::from(event.position.y) - grab_y,
+            );
             if (ratio - divider.ratio).abs() > f32::EPSILON {
                 on_resize(split_id, ratio, window, cx);
             }
@@ -1728,6 +1831,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_split_or_a_pane_with_its_own_header_shows_a_header() {
+        // A lone shell: its tab is its header.
+        assert!(!pane_header_shown(1, false));
+        assert_eq!(pane_header_height(1, false), px(0.0));
+        // Every pane of a split shows the slim one (a zoomed split still counts all its panes).
+        assert!(pane_header_shown(2, false));
+        assert_eq!(pane_header_height(3, false), PANE_HEADER_SLIM_HEIGHT);
+        // A browser brings its address bar, alone or not, at the full height.
+        assert!(pane_header_shown(1, true));
+        assert_eq!(pane_header_height(1, true), Theme::PANE_HEADER_HEIGHT);
+        assert_eq!(pane_header_height(2, true), Theme::PANE_HEADER_HEIGHT);
+        assert!(PANE_HEADER_SLIM_HEIGHT < Theme::PANE_HEADER_HEIGHT);
+    }
+
+    #[test]
     fn kind_icons() {
         assert_eq!(pane_kind_icon(PaneKind::Shell), IconName::Terminal);
         assert_eq!(pane_kind_icon(PaneKind::Browser), IconName::Globe);
@@ -1999,6 +2117,105 @@ mod tests {
             let header = point(px(48.0), px(40.0) + Theme::PANE_HEADER_HEIGHT / 2.0);
             drag_with_frames(cx, header, point(px(200.0), px(20.0)));
             assert_eq!(*log.borrow(), ["pane 1 on tab"]);
+        }
+
+        /// Two side-by-side panes split 30/70 whose divider reports every resize.
+        struct ResizeHost {
+            tree: PaneTree,
+            log: Rc<RefCell<Vec<f32>>>,
+        }
+
+        impl Render for ResizeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let panes = [PaneId(1), PaneId(2)]
+                    .into_iter()
+                    .map(|id| PaneView::new(id, format!("pane {}", id.0), div().size_full()))
+                    .collect();
+                let log = self.log.clone();
+                let host = cx.entity();
+                div().size_full().child(SplitView::new("split", &self.tree, panes).on_resize(
+                    move |split, ratio, _, cx| {
+                        log.borrow_mut().push(ratio);
+                        host.update(cx, |host, cx| {
+                            let _ = host.tree.set_split_ratio(split, ratio);
+                            cx.notify();
+                        });
+                    },
+                ))
+            }
+        }
+
+        fn resize_host(cx: &mut TestAppContext) -> (Rc<RefCell<Vec<f32>>>, &mut VisualTestContext) {
+            cx.update(|cx| cx.set_global(Theme::dark()));
+            let mut tree = PaneTree::new(PaneId(1));
+            assert!(
+                tree.split(PaneId(1), SplitAxis::Horizontal, PaneId(2), 0.3)
+                    .is_ok()
+            );
+            let log: Rc<RefCell<Vec<f32>>> = Rc::default();
+            let host_log = log.clone();
+            let (_host, cx) = cx.add_window_view(move |_, _| ResizeHost {
+                tree,
+                log: host_log,
+            });
+            cx.run_until_parked();
+            (log, cx)
+        }
+
+        /// The middle of the divider of a horizontal split at `ratio` across the whole window.
+        fn divider_point(cx: &mut VisualTestContext, ratio: f32) -> Point<Pixels> {
+            let viewport = cx.update(|window, _| window.viewport_size());
+            let gap = Theme::DIVIDER_THICKNESS;
+            point(
+                (viewport.width - gap) * ratio + gap / 2.0,
+                viewport.height / 2.0,
+            )
+        }
+
+        #[gpui::test]
+        fn a_double_clicked_divider_evens_the_split(cx: &mut TestAppContext) {
+            let (log, cx) = resize_host(cx);
+            let at = divider_point(cx, 0.3);
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(*log.borrow(), [0.5]);
+        }
+
+        #[gpui::test]
+        fn a_divider_grabbed_off_centre_does_not_jump(cx: &mut TestAppContext) {
+            let (log, cx) = resize_host(cx);
+            // Grab 3px right of the line's centre, then move 2px further: the ratio follows the 2px, no more.
+            let at = divider_point(cx, 0.3) + point(px(3.0), px(0.0));
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(at + point(px(2.0), px(0.0)), MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(at + point(px(2.0), px(0.0)), MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+            let viewport = cx.update(|window, _| window.viewport_size());
+            let expected = 0.3 + 2.0 / f32::from(viewport.width - Theme::DIVIDER_THICKNESS);
+            let log = log.borrow();
+            assert_eq!(log.len(), 1);
+            assert!((log[0] - expected).abs() < 1e-4, "{} vs {expected}", log[0]);
         }
 
         #[gpui::test]

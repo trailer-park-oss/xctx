@@ -52,12 +52,11 @@ fn bundled_harness_runs_without_credentials() {
     })
     .expect("spawn harness");
 
-    // With no credentials it still opens, and says how to sign in from the chat.
-    wait_for_text(&session, |text| {
-        text.contains('❯') && text.contains("/login")
-    });
+    // With no credentials it still opens, and says how to sign in from the chat. (xctx draws the prompt itself,
+    // as a native composer, so there is no `❯` on the grid.)
+    wait_for_text(&session, |text| text.contains("/login"));
     session.write(b"/help\r").expect("type /help");
-    wait_for_text(&session, |text| text.contains("At the prompt"));
+    wait_for_text(&session, |text| text.contains("Commands") && text.contains("Keys"));
     session.write(b"\x04").expect("Ctrl-D");
     assert!(
         session.wait_for_exit(TIMEOUT),

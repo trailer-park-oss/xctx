@@ -10,4 +10,4 @@ pub mod policy;
 
 pub use cookie::Cookie;
 pub use error::{BrowserError, Result};
-pub use policy::user_may_open;
+pub use policy::{app_may_open, is_local_file_url, user_may_open};

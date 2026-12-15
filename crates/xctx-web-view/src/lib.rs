@@ -35,7 +35,7 @@ use objc2_web_kit::{
     WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use xctx_browser::{BrowserError, Result, user_may_open};
+use xctx_browser::{BrowserError, Result, is_local_file_url, user_may_open};
 
 use geometry::{Frame, host_frame};
 
@@ -101,6 +101,9 @@ pub struct PageStatus {
 struct State {
     /// Why the last load failed or was refused, until the next one starts.
     error: Option<String>,
+    /// Whether the app opened a local file in the view ([`WebView::load`] on a `file:` URL), so WebKit's
+    /// navigation to it is let through. A page never gets there itself.
+    local_file: bool,
     changes: mpsc::Sender<()>,
 }
 
@@ -142,7 +145,10 @@ define_class!(
                 decision.call((WKNavigationActionPolicy::Allow,));
                 return;
             }
-            if let Err(why) = user_may_open(&url) {
+            let app_file = is_local_file_url(&url) && self.ivars().state.borrow().local_file;
+            if let Err(why) = user_may_open(&url)
+                && !app_file
+            {
                 let mut state = self.ivars().state.borrow_mut();
                 state.error = Some(format!("{url} was not opened: {why}"));
                 state.changed();
@@ -336,6 +342,7 @@ impl WebView {
         let (changes, receiver) = mpsc::channel(0);
         let state = Rc::new(RefCell::new(State {
             error: None,
+            local_file: false,
             changes,
         }));
         let delegate = Delegate::new(mtm, Rc::clone(&state));
@@ -456,14 +463,30 @@ impl WebView {
     }
 
     /// Starts loading `url`. Fails for a URL that is not valid or that the user's browsing may not open
-    /// ([`xctx_browser::user_may_open`]).
+    /// ([`xctx_browser::user_may_open`]); a local `file:` URL, which only the app asks for, is read with access to
+    /// its folder.
     pub fn load(&self, url: &str) -> Result<()> {
         self.check_open()?;
-        user_may_open(url)?;
         let invalid = || BrowserError::InvalidUrl {
             url: url.to_owned(),
             reason: "WebKit cannot read it".to_owned(),
         };
+        // A local file the app shows (a preview of an image the user clicked): WebKit reads it, and the files
+        // beside it, only through `loadFileURL`.
+        if is_local_file_url(url) {
+            let ns_url = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(invalid)?;
+            let folder = ns_url.URLByDeletingLastPathComponent().ok_or_else(invalid)?;
+            self.inner.state.borrow_mut().local_file = true;
+            // SAFETY: a WebKit call on the main thread.
+            let _ = unsafe {
+                self.inner
+                    .view
+                    .loadFileURL_allowingReadAccessToURL(&ns_url, &folder)
+            };
+            return Ok(());
+        }
+        user_may_open(url)?;
+        self.inner.state.borrow_mut().local_file = false;
         let ns_url = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(invalid)?;
         let request = NSURLRequest::requestWithURL(&ns_url);
         // SAFETY: a WebKit call on the main thread.

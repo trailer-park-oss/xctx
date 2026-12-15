@@ -65,6 +65,40 @@ pub enum IconName {
     Layers,
     /// The command key: the command palette.
     Command,
+
+    // Composer
+    /// An arrow pointing up: send a message.
+    ArrowUp,
+    /// A filled square: stop what is running.
+    Stop,
+    /// A checklist: the steps a turn took.
+    ListChecks,
+    /// An open ring, spun while work is in progress.
+    Loader,
+    /// Up and down chevrons: a pop-up menu button.
+    ChevronsUpDown,
+    /// A dial: an effort or intensity setting.
+    Gauge,
+
+    // Title bar
+    /// The harness: a coding agent at work.
+    Sparkles,
+    /// A git branch.
+    GitBranch,
+    /// Two columns: split a pane side by side.
+    Columns2,
+    /// Two rows: split a pane top and bottom.
+    Rows2,
+    /// Tiles: the harness's widget cards.
+    LayoutDashboard,
+    /// A pulse line: a system monitor (htop, btop).
+    Activity,
+    /// Angle brackets: a text editor (vim, helix).
+    Code,
+    /// A window: a full-screen terminal program.
+    AppWindow,
+    /// A chevron pointing down: a menu.
+    ChevronDown,
 }
 
 impl IconName {
@@ -88,6 +122,21 @@ impl IconName {
         Self::Minimize,
         Self::Layers,
         Self::Command,
+        Self::ArrowUp,
+        Self::Stop,
+        Self::ListChecks,
+        Self::Loader,
+        Self::ChevronsUpDown,
+        Self::Gauge,
+        Self::Sparkles,
+        Self::GitBranch,
+        Self::Columns2,
+        Self::Rows2,
+        Self::LayoutDashboard,
+        Self::Activity,
+        Self::Code,
+        Self::AppWindow,
+        Self::ChevronDown,
     ];
 
     /// The asset path used with [`UiAssets`] and [`gpui::svg`].
@@ -111,6 +160,21 @@ impl IconName {
             Self::Minimize => "icons/minimize.svg",
             Self::Layers => "icons/layers.svg",
             Self::Command => "icons/command.svg",
+            Self::ArrowUp => "icons/arrow-up.svg",
+            Self::Stop => "icons/stop.svg",
+            Self::ListChecks => "icons/list-checks.svg",
+            Self::Loader => "icons/loader.svg",
+            Self::ChevronsUpDown => "icons/chevrons-up-down.svg",
+            Self::Gauge => "icons/gauge.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::GitBranch => "icons/git-branch.svg",
+            Self::Columns2 => "icons/columns-2.svg",
+            Self::Rows2 => "icons/rows-2.svg",
+            Self::LayoutDashboard => "icons/layout-dashboard.svg",
+            Self::Activity => "icons/activity.svg",
+            Self::Code => "icons/code.svg",
+            Self::AppWindow => "icons/app-window.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
         }
     }
 
@@ -135,6 +199,21 @@ impl IconName {
             Self::Minimize => "minimize",
             Self::Layers => "layers",
             Self::Command => "command",
+            Self::ArrowUp => "arrow-up",
+            Self::Stop => "stop",
+            Self::ListChecks => "list-checks",
+            Self::Loader => "loader",
+            Self::ChevronsUpDown => "chevrons-up-down",
+            Self::Gauge => "gauge",
+            Self::Sparkles => "sparkles",
+            Self::GitBranch => "git-branch",
+            Self::Columns2 => "columns-2",
+            Self::Rows2 => "rows-2",
+            Self::LayoutDashboard => "layout-dashboard",
+            Self::Activity => "activity",
+            Self::Code => "code",
+            Self::AppWindow => "app-window",
+            Self::ChevronDown => "chevron-down",
         }
     }
 
@@ -159,6 +238,21 @@ impl IconName {
             Self::Minimize => include_bytes!("../assets/icons/minimize.svg"),
             Self::Layers => include_bytes!("../assets/icons/layers.svg"),
             Self::Command => include_bytes!("../assets/icons/command.svg"),
+            Self::ArrowUp => include_bytes!("../assets/icons/arrow-up.svg"),
+            Self::Stop => include_bytes!("../assets/icons/stop.svg"),
+            Self::ListChecks => include_bytes!("../assets/icons/list-checks.svg"),
+            Self::Loader => include_bytes!("../assets/icons/loader.svg"),
+            Self::ChevronsUpDown => include_bytes!("../assets/icons/chevrons-up-down.svg"),
+            Self::Gauge => include_bytes!("../assets/icons/gauge.svg"),
+            Self::Sparkles => include_bytes!("../assets/icons/sparkles.svg"),
+            Self::GitBranch => include_bytes!("../assets/icons/git-branch.svg"),
+            Self::Columns2 => include_bytes!("../assets/icons/columns-2.svg"),
+            Self::Rows2 => include_bytes!("../assets/icons/rows-2.svg"),
+            Self::LayoutDashboard => include_bytes!("../assets/icons/layout-dashboard.svg"),
+            Self::Activity => include_bytes!("../assets/icons/activity.svg"),
+            Self::Code => include_bytes!("../assets/icons/code.svg"),
+            Self::AppWindow => include_bytes!("../assets/icons/app-window.svg"),
+            Self::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
         }
     }
 
