@@ -65,7 +65,13 @@ impl HarnessComposer {
             return None;
         }
         let range = self.selection()?;
-        Some(self.text.chars().skip(range.start).take(range.len()).collect())
+        Some(
+            self.text
+                .chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect(),
+        )
     }
 }
 
@@ -365,7 +371,8 @@ mod tests {
             }))
         );
 
-        let rows = STANDARD.encode("0\tcursor/auto-smart\t✓ 300k\n1\tcursor/grok-4.7\t✓ 256k · current");
+        let rows =
+            STANDARD.encode("0\tcursor/auto-smart\t✓ 300k\n1\tcursor/grok-4.7\t✓ 256k · current");
         let picker = format!("picker\x1fSelect model\x1f2\x1f1696\x1f0\x1f1688\x1f{rows}");
         assert_eq!(
             HarnessUiEvent::parse(picker.as_bytes()),
@@ -488,9 +495,16 @@ mod tests {
         assert_eq!(c.selection(), Some(6..11));
         assert_eq!(c.selected_text().as_deref(), Some("brave"));
         // Anchor after the cursor gives the same range; anchor == cursor is no selection.
-        let reversed = HarnessComposer { cursor: 6, anchor: Some(11), ..c.clone() };
+        let reversed = HarnessComposer {
+            cursor: 6,
+            anchor: Some(11),
+            ..c.clone()
+        };
         assert_eq!(reversed.selection(), Some(6..11));
-        let collapsed = HarnessComposer { anchor: Some(11), ..c.clone() };
+        let collapsed = HarnessComposer {
+            anchor: Some(11),
+            ..c.clone()
+        };
         assert_eq!(collapsed.selection(), None);
         // Secret input never exposes its selected text.
         let secret = HarnessComposer { secret: true, ..c };

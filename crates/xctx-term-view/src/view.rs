@@ -33,7 +33,8 @@ use xctx_ui::{
 use crate::widgets_ui::{EditTarget, WidgetDrag, WidgetEdit};
 
 use crate::composer_input::{
-    CUT_MESSAGE, ComposerDrag, remove_image_message, Granularity, InputGeometry, input_message, line_range, word_range,
+    CUT_MESSAGE, ComposerDrag, Granularity, InputGeometry, input_message, line_range,
+    remove_image_message, word_range,
 };
 
 use crate::context_menu::{
@@ -562,7 +563,10 @@ impl TerminalView {
                             && self.harness_caret_asked.is_some_and(|(c, a, at)| {
                                 (c, a) != reported && at.elapsed() < ECHO_HOLD
                             });
-                        if self.harness_caret_asked.is_some_and(|(c, a, _)| (c, a) == reported) {
+                        if self
+                            .harness_caret_asked
+                            .is_some_and(|(c, a, _)| (c, a) == reported)
+                        {
                             self.harness_caret_asked = None;
                         }
                         if let Some(drag) = self.harness_input_drag.as_mut() {
@@ -1318,7 +1322,12 @@ impl TerminalView {
     }
 
     /// The pointer entered or left a composer control: its tooltip shows after the hover delay.
-    pub(crate) fn hover_harness_tip(&mut self, id: &'static str, hovered: bool, cx: &mut Context<Self>) {
+    pub(crate) fn hover_harness_tip(
+        &mut self,
+        id: &'static str,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !hovered {
             if let Some((current, phase)) = self.harness_tip
                 && current == id
@@ -1492,8 +1501,10 @@ impl TerminalView {
     /// the terminal's directory.
     fn resolve_link_path(&self, path: &str) -> PathBuf {
         let path = match path.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME")
-                .map_or_else(|| PathBuf::from(path), |home| PathBuf::from(home).join(rest)),
+            Some(rest) => std::env::var_os("HOME").map_or_else(
+                || PathBuf::from(path),
+                |home| PathBuf::from(home).join(rest),
+            ),
             None => PathBuf::from(path),
         };
         match self.session.working_directory() {
@@ -2240,19 +2251,20 @@ impl TerminalView {
         let start_ticker = scrollable && outside && !drag.autoscroll;
         drag.autoscroll = scrollable && outside;
         if start_ticker {
-            self.harness_input_scroll_task = Some(cx.spawn(async move |view: WeakEntity<Self>, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(40))
-                        .await;
-                    let more = view
-                        .update(cx, |view, cx| view.composer_autoscroll(cx))
-                        .unwrap_or(false);
-                    if !more {
-                        break;
+            self.harness_input_scroll_task =
+                Some(cx.spawn(async move |view: WeakEntity<Self>, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(40))
+                            .await;
+                        let more = view
+                            .update(cx, |view, cx| view.composer_autoscroll(cx))
+                            .unwrap_or(false);
+                        if !more {
+                            break;
+                        }
                     }
-                }
-            }));
+                }));
         }
         self.composer_drag_select(cx);
     }
@@ -2299,7 +2311,11 @@ impl TerminalView {
     /// harness holds the selection shown (an echo may have been held back mid-drag).
     fn end_composer_drag(&mut self) {
         self.harness_input_scroll_task = None;
-        if self.harness_input_drag.take().is_some_and(|drag| drag.held_echo) {
+        if self
+            .harness_input_drag
+            .take()
+            .is_some_and(|drag| drag.held_echo)
+        {
             let c = &self.harness_composer;
             let _ = self.session.write(&input_message(c.cursor, c.anchor));
         }
@@ -2341,8 +2357,7 @@ impl TerminalView {
                 }
             }
         }
-        let can_copy =
-            self.harness_composer.selection().is_some() && !self.harness_composer.secret;
+        let can_copy = self.harness_composer.selection().is_some() && !self.harness_composer.secret;
         let origin = self
             .view_bounds
             .get()
@@ -2871,8 +2886,15 @@ impl FrameLayout<'_> {
             THUMB_MIN_HEIGHT,
         )
         .map(|(top, height)| {
-            let width = if self.thumb_wide { THUMB_WIDE } else { THUMB_WIDTH };
-            let origin = point(self.bounds.right() - width - THUMB_INSET, self.bounds.top() + top);
+            let width = if self.thumb_wide {
+                THUMB_WIDE
+            } else {
+                THUMB_WIDTH
+            };
+            let origin = point(
+                self.bounds.right() - width - THUMB_INSET,
+                self.bounds.top() + top,
+            );
             let color: Hsla = theme.scrollback_indicator.into();
             (
                 Bounds::new(origin, size(width, height)),
@@ -3230,7 +3252,9 @@ impl TerminalView {
         }
         let track = bounds.size.height;
         let total = (history + rows) as f32;
-        let height = (track * (rows as f32 / total)).max(THUMB_MIN_HEIGHT).min(track);
+        let height = (track * (rows as f32 / total))
+            .max(THUMB_MIN_HEIGHT)
+            .min(track);
         let available = f32::from(track - height);
         if available <= 0.0 {
             return true;
@@ -3511,29 +3535,29 @@ impl Render for TerminalView {
             .as_ref()
             .filter(|_| !crate::widgets_visibility::widgets_hidden(cx))
             .map(|widgets| {
-            let (width, height) = self.bounds.map_or_else(
-                || {
-                    let size = window.viewport_size();
-                    (f32::from(size.width), f32::from(size.height))
-                },
-                |b| (f32::from(b.size.width), f32::from(b.size.height)),
-            );
-            crate::widgets_ui::render_widget_stack(
-                widgets,
-                crate::widgets_ui::StackView {
-                    folded: &self.folded_widgets,
-                    bars: &self.widget_bars,
-                    editor: self.widget_editor.as_ref().map(|e| (&e.target, &e.input)),
-                    dragging: self
-                        .widget_dragging
-                        .as_ref()
-                        .map(|(id, item)| (id.as_str(), *item)),
-                    width,
-                    height,
-                },
-                cx,
-            )
-        });
+                let (width, height) = self.bounds.map_or_else(
+                    || {
+                        let size = window.viewport_size();
+                        (f32::from(size.width), f32::from(size.height))
+                    },
+                    |b| (f32::from(b.size.width), f32::from(b.size.height)),
+                );
+                crate::widgets_ui::render_widget_stack(
+                    widgets,
+                    crate::widgets_ui::StackView {
+                        folded: &self.folded_widgets,
+                        bars: &self.widget_bars,
+                        editor: self.widget_editor.as_ref().map(|e| (&e.target, &e.input)),
+                        dragging: self
+                            .widget_dragging
+                            .as_ref()
+                            .map(|(id, item)| (id.as_str(), *item)),
+                        width,
+                        height,
+                    },
+                    cx,
+                )
+            });
         div()
             .track_focus(&self.focus_handle)
             .key_context(KEY_CONTEXT)
@@ -3637,9 +3661,12 @@ impl Render for TerminalView {
             .children(link_preview)
             .child({
                 let view_bounds = self.view_bounds.clone();
-                canvas(move |bounds, _, _| view_bounds.set(Some(bounds)), |_, (), _, _| {})
-                    .absolute()
-                    .inset_0()
+                canvas(
+                    move |bounds, _, _| view_bounds.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .inset_0()
             })
             // Over everything in the view, the composer too, with a backdrop that closes it.
             .children(context_menu)
@@ -3656,10 +3683,10 @@ impl Render for TerminalView {
                     .absolute()
                     .inset_0()
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        style
-                            .bg(highlight)
-                            .border_2()
-                            .border_color(Rgba { a: 1.0, ..highlight })
+                        style.bg(highlight).border_2().border_color(Rgba {
+                            a: 1.0,
+                            ..highlight
+                        })
                     })
                     .on_drop(cx.listener(Self::on_external_paths_drop)),
             )
@@ -4547,7 +4574,10 @@ mod tests {
                 }
             ]
         );
-        assert!(opened(&events.borrow()).is_empty(), "nothing opens outside xctx");
+        assert!(
+            opened(&events.borrow()).is_empty(),
+            "nothing opens outside xctx"
+        );
 
         let (host, cx) = open_view(cx, print_then_echo(&link));
         wait_until(cx, "the link", |cx| screen(&host, cx).contains("x.rs"));
@@ -4603,7 +4633,9 @@ mod tests {
             file.display()
         );
         let (host, cx) = open_view(cx, print_then_echo(&link));
-        wait_until(cx, "the link", |cx| screen(&host, cx).contains("notes.rs plain"));
+        wait_until(cx, "the link", |cx| {
+            screen(&host, cx).contains("notes.rs plain")
+        });
         let none = gpui::Modifiers::default();
         let at = cell_center(&host, cx, 0, 2);
         cx.simulate_mouse_move(at, None, none);
@@ -4622,7 +4654,11 @@ mod tests {
             }) => {
                 assert_eq!(name, "notes.rs");
                 assert_eq!(highlight, Some(20));
-                assert!(lines.iter().any(|(n, text)| *n == 20 && text == "// line 20"));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|(n, text)| *n == 20 && text == "// line 20")
+                );
             }
             other => panic!("expected the file's preview, got {other:?}"),
         }
@@ -4640,7 +4676,10 @@ mod tests {
         wait_ms(cx, 100);
         assert!(shown_preview(&host, cx).is_some(), "the grace period");
         wait_ms(cx, 300);
-        assert!(shown_preview(&host, cx).is_none(), "closed once the pointer left");
+        assert!(
+            shown_preview(&host, cx).is_none(),
+            "closed once the pointer left"
+        );
         assert!(cx.debug_bounds("link-preview").is_none());
 
         // A word that names nothing on disk has no preview.
@@ -4659,10 +4698,7 @@ mod tests {
         let body = base64::engine::general_purpose::STANDARD.encode("@@ -1 +1 @@\n-old\n+new\n");
         let card = format!(r"\033]7772;card\037c7\037tool\037edit\037src/a.rs\037ok\037{body}\007");
         let row = r"\033]8;;xctx://card/c7\033\\Edit src/a.rs\033]8;;\033\\\n";
-        let (host, cx) = open_view(
-            cx,
-            print_then_echo(&format!("{HARNESS_STATUS}{card}{row}")),
-        );
+        let (host, cx) = open_view(cx, print_then_echo(&format!("{HARNESS_STATUS}{card}{row}")));
         wait_until(cx, "the card row", |cx| {
             screen(&host, cx).contains("Edit src/a.rs")
                 && host.read_with(cx, |host, cx| !host.0.read(cx).harness_cards.is_empty())
@@ -4687,7 +4723,10 @@ mod tests {
             }
             other => panic!("expected the card in the preview pane, got {other:?}"),
         }
-        assert!(shown_preview(&host, cx).is_none(), "Open closes the popover");
+        assert!(
+            shown_preview(&host, cx).is_none(),
+            "Open closes the popover"
+        );
     }
 
     /// Sends a platform file drag of `paths` over `at`, then drops it there.
@@ -4722,7 +4761,9 @@ mod tests {
         });
         let at = bounds(cx, "harness-send-btn").center();
         drop_files(cx, at, &["/tmp/b.png"]);
-        wait_until(cx, "the button drop", |cx| screen(&host, cx).contains("/tmp/b.png"));
+        wait_until(cx, "the button drop", |cx| {
+            screen(&host, cx).contains("/tmp/b.png")
+        });
         let padding = point(card.left() - px(6.0), card.center().y);
         drop_files(cx, padding, &["/tmp/c.png", "/tmp/d e.txt"]);
         wait_until(cx, "the padding drop", |cx| {
@@ -4730,7 +4771,9 @@ mod tests {
         });
         // The grid still takes drops too.
         drop_files(cx, point(px(40.0), px(40.0)), &["/tmp/grid.png"]);
-        wait_until(cx, "the grid drop", |cx| screen(&host, cx).contains("/tmp/grid.png"));
+        wait_until(cx, "the grid drop", |cx| {
+            screen(&host, cx).contains("/tmp/grid.png")
+        });
     }
 
     /// A file dropped on a widget card pastes its path like a drop on the grid.
@@ -4994,8 +5037,12 @@ mod tests {
         let steps = bounds(cx, "harness-dock-steps");
         cx.simulate_mouse_move(steps.center(), None, gpui::Modifiers::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("harness-tip").is_none(), "not before the delay");
-        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        assert!(
+            cx.debug_bounds("harness-tip").is_none(),
+            "not before the delay"
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -5004,20 +5051,31 @@ mod tests {
             (f32::from(steps.top() - tip.bottom()) - 6.0).abs() < 0.5,
             "6px above: tip {tip:?}, control {steps:?}"
         );
-        assert!((f32::from(tip.center().x - steps.center().x)).abs() < 1.0, "centred");
+        assert!(
+            (f32::from(tip.center().x - steps.center().x)).abs() < 1.0,
+            "centred"
+        );
 
         let send = bounds(cx, "harness-send-btn");
         cx.simulate_mouse_move(send.center(), None, gpui::Modifiers::default());
-        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         let tip = bounds(cx, "harness-tip");
         let pane = cx.update(|window, _| window.viewport_size().width);
-        assert!(tip.right() <= pane - px(8.0) + px(0.5), "inside the pane: {tip:?}");
+        assert!(
+            tip.right() <= pane - px(8.0) + px(0.5),
+            "inside the pane: {tip:?}"
+        );
         assert!(tip.bottom() <= send.top() - px(5.5));
 
-        cx.simulate_mouse_down(send.center(), gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(
+            send.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
         cx.run_until_parked();
         assert!(cx.debug_bounds("harness-tip").is_none(), "a press hides it");
     }
@@ -5027,14 +5085,17 @@ mod tests {
     fn text_composer_then_echo(
         cx: &mut gpui::TestAppContext,
     ) -> (Entity<Host>, &mut gpui::VisualTestContext) {
-        let composer = r"\033]7772;composer\037aGVsbG8gYnJhdmUgd29ybGQ=\03717\0370\037\037\037\037\007";
+        let composer =
+            r"\033]7772;composer\037aGVsbG8gYnJhdmUgd29ybGQ=\03717\0370\037\037\037\037\007";
         cx.update(|cx| xctx_ui::MotionSettings::set_reduced(cx, true));
         // Non-canonical, so the line discipline never holds back a long run without newlines.
         let output = format!("\\033[?2004h{HARNESS_STATUS}{composer}");
         let (host, cx) = open_view(
             cx,
-            TerminalConfig::new("/bin/sh")
-                .args(["-c", &format!("printf '{output}'; stty -icanon; exec cat -t")]),
+            TerminalConfig::new("/bin/sh").args([
+                "-c",
+                &format!("printf '{output}'; stty -icanon; exec cat -t"),
+            ]),
         );
         wait_until(cx, "the composer", |cx| {
             host.read_with(cx, |host, cx| {
@@ -5112,7 +5173,9 @@ mod tests {
             TerminalConfig::new("/bin/sh").args(["-c", "seq 1 600; exec cat"]),
         );
         wait_until(cx, "the scrollback", |cx| {
-            host.read_with(cx, |host, cx| host.0.read(cx).session().history_size() > 400)
+            host.read_with(cx, |host, cx| {
+                host.0.read(cx).session().history_size() > 400
+            })
         });
         let session_offset = |host: &Entity<Host>, cx: &mut gpui::VisualTestContext| {
             host.read_with(cx, |host, cx| host.0.read(cx).session().display_offset())
@@ -5128,7 +5191,10 @@ mod tests {
             let view = host.0.read(cx);
             let (bounds, top, height) = view.scrollbar_thumb().expect("the thumb shows");
             let thumb = Bounds::new(
-                point(bounds.right() - THUMB_WIDTH - THUMB_INSET, bounds.top() + top),
+                point(
+                    bounds.right() - THUMB_WIDTH - THUMB_INSET,
+                    bounds.top() + top,
+                ),
                 size(THUMB_WIDTH, height),
             );
             (thumb, view.session().history_size())
@@ -5146,9 +5212,18 @@ mod tests {
         cx.simulate_mouse_move(up, gpui::MouseButton::Left, none);
         cx.run_until_parked();
         let dragged = session_offset(&host, cx);
-        assert!(dragged > 40, "dragging the thumb up scrolls back: {dragged}");
         assert!(
-            host.read_with(cx, |host, cx| host.0.read(cx).session().snapshot().selection.is_none()),
+            dragged > 40,
+            "dragging the thumb up scrolls back: {dragged}"
+        );
+        assert!(
+            host.read_with(cx, |host, cx| host
+                .0
+                .read(cx)
+                .session()
+                .snapshot()
+                .selection
+                .is_none()),
             "a thumb drag selects nothing"
         );
         // Far past the top: the very start of history.
@@ -5173,11 +5248,15 @@ mod tests {
         let output = format!("\\033[?2004h{HARNESS_STATUS}{composer}");
         let (host, cx) = open_view(
             cx,
-            TerminalConfig::new("/bin/sh")
-                .args(["-c", &format!("printf '{output}'; stty -icanon; exec cat -t")]),
+            TerminalConfig::new("/bin/sh").args([
+                "-c",
+                &format!("printf '{output}'; stty -icanon; exec cat -t"),
+            ]),
         );
         wait_until(cx, "the image chips", |cx| {
-            host.read_with(cx, |host, cx| host.0.read(cx).harness_composer.images.len() == 2)
+            host.read_with(cx, |host, cx| {
+                host.0.read(cx).harness_composer.images.len() == 2
+            })
         });
         cx.run_until_parked();
         let remove = bounds(cx, "harness-image-remove-0");
@@ -5189,7 +5268,9 @@ mod tests {
         cx.run_until_parked();
         press(cx, remove.center(), 1, gpui::Modifiers::default());
         wait_for_input(&host, cx, r#"{"remove_image":0}"#);
-        let images = host.read_with(cx, |host, cx| host.0.read(cx).harness_composer.images.clone());
+        let images = host.read_with(cx, |host, cx| {
+            host.0.read(cx).harness_composer.images.clone()
+        });
         assert_eq!(images, ["[Image #2: b.png]"]);
     }
 
@@ -5205,7 +5286,11 @@ mod tests {
         let at = composer_point(&host, cx, 6);
         press(cx, at, 1, none);
         wait_for_input(&host, cx, r#"{"cursor":6,"anchor":null}"#);
-        assert_eq!(composer_caret(&host, cx), (6, None), "shown before the harness answers");
+        assert_eq!(
+            composer_caret(&host, cx),
+            (6, None),
+            "shown before the harness answers"
+        );
 
         // Just right of a glyph's midpoint goes after it; just left, before it.
         let h = composer_point(&host, cx, 0);
@@ -5221,7 +5306,11 @@ mod tests {
         press(cx, point(input.right() - px(4.0), h.y), 1, none);
         wait_for_input(&host, cx, r#"{"cursor":17,"anchor":null}"#);
         press(cx, point(input.left() + px(2.0), h.y), 1, none);
-        assert_eq!(composer_caret(&host, cx), (0, None), "the padding left is the start");
+        assert_eq!(
+            composer_caret(&host, cx),
+            (0, None),
+            "the padding left is the start"
+        );
 
         // A drag from "brave" to "world" selects across.
         let from = composer_point(&host, cx, 6);
@@ -5254,7 +5343,9 @@ mod tests {
         assert_eq!(composer_caret(&host, cx), (11, Some(6)));
         cx.simulate_keystrokes("cmd-c");
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
             Some("brave")
         );
 
@@ -5270,7 +5361,9 @@ mod tests {
         cx.simulate_keystrokes("cmd-x");
         wait_for_input(&host, cx, r#"{"cut":true}"#);
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
             Some("brave")
         );
         let text = host.read_with(cx, |host, cx| host.0.read(cx).harness_composer.text.clone());
@@ -5352,11 +5445,18 @@ mod tests {
         let wrap = (4..len)
             .find(|&i| origin(cx, i + 1).y > origin(cx, i).y)
             .expect("the long line wraps");
-        assert!(origin(cx, 4).y > origin(cx, 3).y, "the line break starts a row");
+        assert!(
+            origin(cx, 4).y > origin(cx, 3).y,
+            "the line break starts a row"
+        );
         for i in [0, 2, 3, 4, 7, 9, wrap - 1, wrap + 1, wrap + 6] {
             let at = origin(cx, i);
             press(cx, at, 1, none);
-            assert_eq!(composer_caret(&host, cx), (i, None), "a click before char {i}");
+            assert_eq!(
+                composer_caret(&host, cx),
+                (i, None),
+                "a click before char {i}"
+            );
         }
         // Right of the first line ("one") is its end, before the break.
         let input = bounds(cx, "harness-input-scroll");
@@ -5385,7 +5485,10 @@ mod tests {
         let none = gpui::Modifiers::default();
         let sent = |cx: &mut gpui::VisualTestContext, json: &str| {
             let expected = format!("^[[200~__xctx_input__:{json}^[[201~");
-            screen(&host, cx).replace('\n', "").matches(&expected).count()
+            screen(&host, cx)
+                .replace('\n', "")
+                .matches(&expected)
+                .count()
         };
         let from = composer_point(&host, cx, 0);
         let to = composer_point(&host, cx, 5);
@@ -5396,7 +5499,11 @@ mod tests {
         wait_for_input(&host, cx, r#"{"cursor":5,"anchor":0}"#);
         // The harness's answer to the press arrives late.
         set_composer(&host, cx, "hello brave world", 0, None);
-        assert_eq!(composer_caret(&host, cx), (5, Some(0)), "the drag keeps its selection");
+        assert_eq!(
+            composer_caret(&host, cx),
+            (5, Some(0)),
+            "the drag keeps its selection"
+        );
         let before = sent(cx, r#"{"cursor":5,"anchor":0}"#);
         cx.simulate_mouse_up(to, gpui::MouseButton::Left, none);
         wait_until(cx, "the resync", |cx| {

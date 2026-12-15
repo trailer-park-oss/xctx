@@ -7,11 +7,10 @@
 //! danger say how the session is doing (context pressure, Stop).
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Bounds, Context, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
-    Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, StyledText, canvas,
-    deferred, div, fill,
-    point, prelude::FluentBuilder, px, radians, rgba, svg,
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, Context, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, ScrollHandle,
+    SharedString, Size, StatefulInteractiveElement, Styled, StyledText, canvas, deferred, div,
+    fill, point, prelude::FluentBuilder, px, radians, rgba, svg,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,7 +27,15 @@ pub(crate) const THINK_LEVELS: [&str; 7] =
     ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// How each level reads in the bar and its menu.
-const THINK_NAMES: [&str; 7] = ["Off", "Minimal", "Low", "Medium", "High", "Extra high", "Max"];
+const THINK_NAMES: [&str; 7] = [
+    "Off",
+    "Minimal",
+    "Low",
+    "Medium",
+    "High",
+    "Extra high",
+    "Max",
+];
 
 /// Height of one picker row; the scrollbar is sized from it.
 const ROW_H: f32 = 32.0;
@@ -68,7 +75,11 @@ fn tip(label: impl Into<SharedString>, key: Option<&'static str>) -> Tip {
     tip_with(label, None, key)
 }
 
-fn tip_with(label: impl Into<SharedString>, detail: Option<String>, key: Option<&'static str>) -> Tip {
+fn tip_with(
+    label: impl Into<SharedString>,
+    detail: Option<String>,
+    key: Option<&'static str>,
+) -> Tip {
     Tip {
         label: label.into(),
         detail: detail.map(Into::into),
@@ -111,9 +122,11 @@ fn with_tip(
     }
     let layout = tips.layout.clone();
     el.relative()
-        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-            this.hover_harness_tip(id, *hovered, cx)
-        }))
+        .on_hover(
+            cx.listener(move |this, hovered: &bool, _, cx| {
+                this.hover_harness_tip(id, *hovered, cx)
+            }),
+        )
         // A press hides the tooltip until the pointer leaves, as on macOS.
         .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.hide_harness_tip(cx)))
         .child(
@@ -136,7 +149,10 @@ fn render_tip(tips: Tips, theme: Theme) -> Option<AnyElement> {
     let tip = tips.shown_tip?;
     let (control, dock, size) = {
         let layout = tips.layout.borrow();
-        let size = layout.tip.filter(|(tip_id, _)| *tip_id == id).map(|(_, size)| size);
+        let size = layout
+            .tip
+            .filter(|(tip_id, _)| *tip_id == id)
+            .map(|(_, size)| size);
         (*layout.controls.get(id)?, layout.dock?, size)
     };
     let (w, h) = size.map_or((0.0, 0.0), |s| (f32::from(s.width), f32::from(s.height)));
@@ -268,9 +284,10 @@ fn image_chip(
                 .size(px(16.0))
                 .rounded_full()
                 .bg(theme.text_muted.alpha(0.22))
-                .group_hover(SharedString::from(format!("harness-image-x-{index}")), |s| {
-                    s.bg(theme.text_muted.alpha(0.38))
-                })
+                .group_hover(
+                    SharedString::from(format!("harness-image-x-{index}")),
+                    |s| s.bg(theme.text_muted.alpha(0.38)),
+                )
                 .child(icon(IconName::Close, 10.0, theme.text)),
         )
         .group(SharedString::from(format!("harness-image-x-{index}")))
@@ -429,9 +446,13 @@ pub(crate) fn render_composer_dock(
                 .when(has_modal, |el| {
                     el.child(tag(composer.modal_title.clone(), theme.accent))
                 })
-                .children(composer.images.iter().enumerate().map(|(index, badge)| {
-                    image_chip(index, badge, theme, &mut tips, cx)
-                }))
+                .children(
+                    composer
+                        .images
+                        .iter()
+                        .enumerate()
+                        .map(|(index, badge)| image_chip(index, badge, theme, &mut tips, cx)),
+                )
                 .when(!composer.flash.is_empty(), |el| {
                     el.child(tag(composer.flash.clone(), theme.warning))
                 })
@@ -583,7 +604,13 @@ pub(crate) fn render_composer_dock(
                 } else {
                     "Show tool steps"
                 };
-                with_tip(el, "harness-dock-steps", tip(label, Some("⌃O")), &mut tips, cx)
+                with_tip(
+                    el,
+                    "harness-dock-steps",
+                    tip(label, Some("⌃O")),
+                    &mut tips,
+                    cx,
+                )
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_latest_harness_card(cx)))
             .child(icon(
@@ -624,7 +651,15 @@ pub(crate) fn render_composer_dock(
             .min_w_0()
             .flex_shrink(1.0)
             .text_size(px(LABEL))
-            .map(|el| with_tip(el, "harness-busy", tip(status.busy.clone(), None), &mut tips, cx))
+            .map(|el| {
+                with_tip(
+                    el,
+                    "harness-busy",
+                    tip(status.busy.clone(), None),
+                    &mut tips,
+                    cx,
+                )
+            })
             .child(spinner)
             .when(busy_text, |el| {
                 el.child(
@@ -664,7 +699,10 @@ pub(crate) fn render_composer_dock(
         };
         let mut detail = format!("{} left", short_tokens(left));
         if status.cost_micros > 0 {
-            detail.push_str(&format!(" · {} this session", format_cost(status.cost_micros)));
+            detail.push_str(&format!(
+                " · {} this session",
+                format_cost(status.cost_micros)
+            ));
         }
         right_controls = right_controls.child(
             div()
@@ -817,7 +855,13 @@ fn context_ring(fraction: f32, track: Hsla, fill: Hsla) -> impl IntoElement {
                 let angle = (fraction * std::f32::consts::TAU).max(0.4);
                 pie.move_to(center);
                 pie.line_to(at(r, 0.0));
-                pie.arc_to(radii, px(0.0), angle > std::f32::consts::PI, true, at(r, angle));
+                pie.arc_to(
+                    radii,
+                    px(0.0),
+                    angle > std::f32::consts::PI,
+                    true,
+                    at(r, angle),
+                );
             }
             pie.close();
             if let Ok(path) = pie.build() {
@@ -1011,17 +1055,15 @@ fn render_effort_menu(
             .hover(|h| h.bg(theme.accent).text_color(theme.on_accent))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| this.choose_harness_effort(i, cx)))
-            .child(
-                div().w(px(16.0)).flex().justify_center().when(here, |el| {
-                    el.child(
-                        svg()
-                            .path(IconName::Check.path())
-                            .size(px(13.0))
-                            .text_color(theme.text)
-                            .group_hover(group.clone(), |s| s.text_color(theme.on_accent)),
-                    )
-                }),
-            )
+            .child(div().w(px(16.0)).flex().justify_center().when(here, |el| {
+                el.child(
+                    svg()
+                        .path(IconName::Check.path())
+                        .size(px(13.0))
+                        .text_color(theme.text)
+                        .group_hover(group.clone(), |s| s.text_color(theme.on_accent)),
+                )
+            }))
             .child(
                 div()
                     .flex_1()
@@ -1465,16 +1507,18 @@ fn render_row(
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _, _, cx| this.select_harness_picker_row(idx, cx)))
         // A check marks what is in use now, as in a macOS menu.
-        .when(kind != Kind::Commands, |el| el.child(
-            div()
-                .w(px(18.0))
-                .flex()
-                .flex_none()
-                .justify_center()
-                .when(current, |el| {
-                    el.child(icon(IconName::Check, 13.0, theme.accent))
-                }),
-        ))
+        .when(kind != Kind::Commands, |el| {
+            el.child(
+                div()
+                    .w(px(18.0))
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .when(current, |el| {
+                        el.child(icon(IconName::Check, 13.0, theme.accent))
+                    }),
+            )
+        })
         .when(kind == Kind::Commands, |el| el.pl(px(12.0)))
         .when(kind == Kind::Generic && !provider.is_empty(), |el| {
             el.child(

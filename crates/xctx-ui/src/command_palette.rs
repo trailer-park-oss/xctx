@@ -270,13 +270,15 @@ impl CommandPalette {
             .cursor_pointer()
             .when(selected, |row| row.child(fill))
             .text_color(theme.text)
-            .on_mouse_move(cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
-                let moved = this.pointer.is_some_and(|last| last != event.position);
-                this.pointer = Some(event.position);
-                if moved {
-                    this.select(index, cx);
-                }
-            }))
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let moved = this.pointer.is_some_and(|last| last != event.position);
+                    this.pointer = Some(event.position);
+                    if moved {
+                        this.select(index, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.run(index, cx)))
             .child(Icon::new(icon).size(IconSize::Sm).color(if selected {
                 theme.text

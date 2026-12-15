@@ -13,10 +13,10 @@ use alacritty_terminal::sync::FairMutex;
 use polling::{Event, Events, PollMode, Poller};
 
 use crate::completion::{Completion, PrivateOscFilter};
-use crate::harness::HarnessUiEvent;
 use crate::config::TerminalConfig;
 use crate::emulator::{Emulator, SelectionMode, Side, TerminalEvent};
 use crate::error::TermError;
+use crate::harness::HarnessUiEvent;
 use crate::pty;
 use crate::size::TermSize;
 use crate::snapshot::{GridSnapshot, TerminalModes, ViewportPoint};

@@ -26,7 +26,8 @@ pub fn user_may_open(url: &str) -> Result<()> {
 /// Whether `url` is a `file:` URL on this Mac (no host, or `localhost`).
 pub fn is_local_file_url(url: &str) -> bool {
     Url::parse(url.trim()).is_ok_and(|parsed| {
-        parsed.scheme() == "file" && matches!(parsed.host_str(), None | Some("") | Some("localhost"))
+        parsed.scheme() == "file"
+            && matches!(parsed.host_str(), None | Some("") | Some("localhost"))
     })
 }
 

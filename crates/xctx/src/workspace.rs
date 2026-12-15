@@ -72,9 +72,7 @@ fn preview_kind(target: &PreviewTarget) -> std::io::Result<PaneKindChoice> {
         PreviewTarget::Image { path } => PaneKindChoice::Browser(Some(file_url(path))),
         PreviewTarget::Directory { path } => {
             let path = shell_single_quote(&path.to_string_lossy());
-            PaneKindChoice::Command(format!(
-                "{{ CLICOLOR_FORCE=1 ls -laG {path}; }} | less -R"
-            ))
+            PaneKindChoice::Command(format!("{{ CLICOLOR_FORCE=1 ls -laG {path}; }} | less -R"))
         }
         PreviewTarget::Card {
             id,
@@ -88,7 +86,10 @@ fn preview_kind(target: &PreviewTarget) -> std::io::Result<PaneKindChoice> {
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                 .collect();
-            let file = dir.join(format!("card-{safe}.{}", if *diff { "diff" } else { "txt" }));
+            let file = dir.join(format!(
+                "card-{safe}.{}",
+                if *diff { "diff" } else { "txt" }
+            ));
             std::fs::write(&file, body)?;
             let language = if *diff { "diff" } else { "txt" };
             PaneKindChoice::Command(pager_command(

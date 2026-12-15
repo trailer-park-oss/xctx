@@ -2126,26 +2126,24 @@ mod tests {
         }
 
         impl Render for ResizeHost {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                cx: &mut Context<Self>,
-            ) -> impl IntoElement {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let panes = [PaneId(1), PaneId(2)]
                     .into_iter()
                     .map(|id| PaneView::new(id, format!("pane {}", id.0), div().size_full()))
                     .collect();
                 let log = self.log.clone();
                 let host = cx.entity();
-                div().size_full().child(SplitView::new("split", &self.tree, panes).on_resize(
-                    move |split, ratio, _, cx| {
-                        log.borrow_mut().push(ratio);
-                        host.update(cx, |host, cx| {
-                            let _ = host.tree.set_split_ratio(split, ratio);
-                            cx.notify();
-                        });
-                    },
-                ))
+                div()
+                    .size_full()
+                    .child(SplitView::new("split", &self.tree, panes).on_resize(
+                        move |split, ratio, _, cx| {
+                            log.borrow_mut().push(ratio);
+                            host.update(cx, |host, cx| {
+                                let _ = host.tree.set_split_ratio(split, ratio);
+                                cx.notify();
+                            });
+                        },
+                    ))
             }
         }
 
@@ -2208,8 +2206,16 @@ mod tests {
             let at = divider_point(cx, 0.3) + point(px(3.0), px(0.0));
             cx.simulate_mouse_move(at, None, Modifiers::default());
             cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
-            cx.simulate_mouse_move(at + point(px(2.0), px(0.0)), MouseButton::Left, Modifiers::default());
-            cx.simulate_mouse_up(at + point(px(2.0), px(0.0)), MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(
+                at + point(px(2.0), px(0.0)),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+            cx.simulate_mouse_up(
+                at + point(px(2.0), px(0.0)),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
             cx.run_until_parked();
             let viewport = cx.update(|window, _| window.viewport_size());
             let expected = 0.3 + 2.0 / f32::from(viewport.width - Theme::DIVIDER_THICKNESS);

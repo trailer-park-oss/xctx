@@ -8,7 +8,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, BoxShadow, Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
+    AnyElement, Bounds, BoxShadow, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, Pixels, Point, ScrollHandle, SharedString, Size,
     StatefulInteractiveElement, Styled, StyledImage, div, img, point, prelude::FluentBuilder, px,
     rgba, size,
@@ -274,9 +274,10 @@ pub fn human_size(bytes: u64) -> String {
 /// off the main thread. `None` when nothing is there.
 pub fn load_path_preview(path: &Path, line: Option<usize>) -> Option<PreviewContent> {
     let meta = std::fs::metadata(path).ok()?;
-    let name = path
-        .file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     if meta.is_dir() {
         let mut entries: Vec<(bool, String)> = std::fs::read_dir(path)
             .ok()?
@@ -289,8 +290,11 @@ pub fn load_path_preview(path: &Path, line: Option<usize>) -> Option<PreviewCont
         let total = entries.len();
         // Folders first, then by name, hidden ones last.
         entries.sort_by(|a, b| {
-            (!a.0, a.1.starts_with('.'), a.1.to_lowercase())
-                .cmp(&(!b.0, b.1.starts_with('.'), b.1.to_lowercase()))
+            (!a.0, a.1.starts_with('.'), a.1.to_lowercase()).cmp(&(
+                !b.0,
+                b.1.starts_with('.'),
+                b.1.to_lowercase(),
+            ))
         });
         let entries = entries
             .into_iter()
@@ -415,12 +419,7 @@ pub fn card_is_diff(title: &str, body: &str) -> bool {
 
 /// The preview of a harness card.
 pub fn card_preview(card: &xctx_term::HarnessCard) -> PreviewContent {
-    let mut lines: Vec<String> = card
-        .body
-        .lines()
-        .take(CARD_LINES)
-        .map(clean_line)
-        .collect();
+    let mut lines: Vec<String> = card.body.lines().take(CARD_LINES).map(clean_line).collect();
     if lines.is_empty() {
         lines.push("(no output)".to_owned());
     }
@@ -639,10 +638,9 @@ pub(crate) fn render_link_preview(
             .py(px(BODY_PAD))
             .children(lines.iter().map(|line| {
                 let (color, bg) = match line.as_bytes().first() {
-                    Some(b'+') if *diff && !line.starts_with("+++") => (
-                        theme.success.alpha(0.9),
-                        Some(theme.success.alpha(0.10)),
-                    ),
+                    Some(b'+') if *diff && !line.starts_with("+++") => {
+                        (theme.success.alpha(0.9), Some(theme.success.alpha(0.10)))
+                    }
                     Some(b'-') if *diff && !line.starts_with("---") => {
                         (theme.danger.alpha(0.9), Some(theme.danger.alpha(0.10)))
                     }
@@ -675,11 +673,7 @@ pub(crate) fn render_link_preview(
             .justify_center()
             .p(px(BODY_PAD))
             .size_full()
-            .child(
-                img(path.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
+            .child(img(path.clone()).size_full().object_fit(ObjectFit::Contain))
             .into_any_element(),
     };
     let image = matches!(content, PreviewContent::Image { .. });
@@ -773,13 +767,17 @@ mod tests {
     #[test]
     fn binary_files_are_told_from_text() {
         assert!(looks_binary(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"));
-        assert!(!looks_binary("fn main() { println!(\"héllo\"); }\n".as_bytes()));
+        assert!(!looks_binary(
+            "fn main() { println!(\"héllo\"); }\n".as_bytes()
+        ));
         assert!(!looks_binary(b""));
         // A multi-byte character cut by the read cap is still text.
         let mut cut = "é".repeat(10).into_bytes();
         cut.pop();
         assert!(!looks_binary(&cut));
-        assert!(looks_binary(&[0xff, 0xfe, 0xfd, 0xfc, 0xc3, 0x28, 0xa0, 0xa1]));
+        assert!(looks_binary(&[
+            0xff, 0xfe, 0xfd, 0xfc, 0xc3, 0x28, 0xa0, 0xa1
+        ]));
     }
 
     #[test]
@@ -881,7 +879,10 @@ mod tests {
             svg_dimensions(r#"<svg width="120px" height="40" viewBox="0 0 1 1">"#),
             Some((120, 40))
         );
-        assert_eq!(svg_dimensions(r#"<svg viewBox="0,0,64,32">"#), Some((64, 32)));
+        assert_eq!(
+            svg_dimensions(r#"<svg viewBox="0,0,64,32">"#),
+            Some((64, 32))
+        );
         assert_eq!(
             svg_dimensions(r#"<svg stroke-width="2" viewBox="0 0 10 20">"#),
             Some((10, 20)),

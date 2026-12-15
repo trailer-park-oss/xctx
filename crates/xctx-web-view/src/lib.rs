@@ -475,7 +475,9 @@ impl WebView {
         // beside it, only through `loadFileURL`.
         if is_local_file_url(url) {
             let ns_url = NSURL::URLWithString(&NSString::from_str(url)).ok_or_else(invalid)?;
-            let folder = ns_url.URLByDeletingLastPathComponent().ok_or_else(invalid)?;
+            let folder = ns_url
+                .URLByDeletingLastPathComponent()
+                .ok_or_else(invalid)?;
             self.inner.state.borrow_mut().local_file = true;
             // SAFETY: a WebKit call on the main thread.
             let _ = unsafe {

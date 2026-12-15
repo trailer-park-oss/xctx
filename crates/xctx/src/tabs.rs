@@ -955,9 +955,13 @@ mod tests {
     fn a_full_screen_program_names_its_tab_unless_the_harness_runs() {
         let home = Path::new("/Users/me");
         let repo = Path::new("/Users/me/src/xctx");
-        let title = |osc, program, harness| program_title(osc, program, harness, Some(repo), Some(home));
+        let title =
+            |osc, program, harness| program_title(osc, program, harness, Some(repo), Some(home));
         // The shell's stale title gives way to the program.
-        assert_eq!(title(Some("~/src/xctx"), Some("htop"), false), "htop · xctx");
+        assert_eq!(
+            title(Some("~/src/xctx"), Some("htop"), false),
+            "htop · xctx"
+        );
         // A title the program set itself, naming it, is kept.
         assert_eq!(
             title(Some("main.rs (~/src/xctx) - NVIM"), Some("nvim"), false),
