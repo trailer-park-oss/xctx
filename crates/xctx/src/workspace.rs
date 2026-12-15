@@ -9,22 +9,24 @@ use std::rc::Rc;
 
 use gpui::{
     Action, Animation, AnimationExt, AnyElement, App, Bounds, Context, DragMoveEvent, Entity,
-    FocusHandle, Focusable, FontWeight, IntoElement, ParentElement, Pixels, Render, SharedString,
-    StyleRefinement, Styled, Subscription, Task, Window, WindowAppearance,
+    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, ParentElement, Pixels, Render,
+    SharedString, StyleRefinement, Styled, Subscription, Task, Window, WindowAppearance,
     WindowBackgroundAppearance, canvas, div, prelude::*, px,
 };
 use xctx_core::palette::{PaletteItem, PaletteKind};
 use xctx_layout::{DropEdge, FocusDirection, PaneId, PaneKind, PaneTree, SplitAxis, SplitId};
 use xctx_term::{TerminalConfig, TerminalLinkKind};
-use xctx_term_view::{TerminalFont, TerminalTheme, TerminalView, TerminalViewEvent};
+use xctx_term_view::{PreviewTarget, TerminalFont, TerminalTheme, TerminalView, TerminalViewEvent};
 use xctx_ui::command_palette::{CommandPalette, PaletteEvent};
+use xctx_ui::components::Tooltip;
+use xctx_ui::gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use xctx_ui::motion::{
-    SPRING_BOUNCY, SPRING_SNAPPY, SpringAnimation, ease_out_expo, lerp_unclamped, spring_animation,
+    SPRING_BOUNCY, SPRING_SNAPPY, SpringAnimation, ease_out_expo, spring_animation,
 };
 use xctx_ui::{
     BannerKind, Button, ButtonSize, ButtonVariant, DragPreview, DraggedPane, DraggedTab, Icon,
-    IconName, IconSize, MotionSettings, PaneView, SplitView, StatusBanner, Theme, Tone, keycap,
-    offset_px, opacity_for, window_drag_area,
+    IconName, IconSize, MotionSettings, PaneView, SplitView, StatusBanner, Theme, Tone, offset_px,
+    opacity_for, window_drag_area,
 };
 
 use crate::browser::BrowserPane;
@@ -33,11 +35,15 @@ use crate::keymap::{
     FocusPrev, FocusRight, FocusUp, ImportBrowserData, InstallTools, NewBrowserSplit,
     NewBrowserTab, NewHypomnemaTab, NewTab, NextTab, PrevTab, Quit, ReloadPage, ResizeDown,
     ResizeLeft, ResizeRight, ResizeUp, SplitDown, SplitRight, TogglePalette, ToggleTranslucency,
-    ToggleZoom, WORKSPACE_CONTEXT, key_chord, with_key_chord,
+    ToggleZoom, WORKSPACE_CONTEXT, key_chord,
 };
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
 use crate::ui_prefs::{UiPrefs, prefs_path};
+
+/// The title bar: live tabs, the breadcrumb, the buttons and the tab hover card.
+#[path = "title_bar.rs"]
+mod title_bar;
 
 /// What a new pane runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +54,104 @@ pub(crate) enum PaneKindChoice {
     Browser(Option<String>),
     /// A command from the app's bundled `shell/bin`, run in the login shell. The pane closes when it exits.
     Script(&'static str),
+    /// Like [`PaneKindChoice::Script`], for a command built at run time.
+    Command(String),
+}
+
+/// The share of a split a new preview pane takes, beside the pane whose link was clicked.
+const PREVIEW_SHARE: f32 = 0.45;
+
+/// What a preview pane runs for `target`: a pager on a text file (the bundled `bat`, else `less`) with the line
+/// highlighted and in view, a browser on an image's `file://` URL, a listing of a folder, or a pager on a card's
+/// body written to a temporary file.
+fn preview_kind(target: &PreviewTarget) -> std::io::Result<PaneKindChoice> {
+    Ok(match target {
+        PreviewTarget::Text { path, line } => {
+            PaneKindChoice::Command(pager_command(&path.to_string_lossy(), *line, None))
+        }
+        PreviewTarget::Image { path } => PaneKindChoice::Browser(Some(file_url(path))),
+        PreviewTarget::Directory { path } => {
+            let path = shell_single_quote(&path.to_string_lossy());
+            PaneKindChoice::Command(format!("{{ CLICOLOR_FORCE=1 ls -laG {path}; }} | less -R"))
+        }
+        PreviewTarget::Card {
+            id,
+            title,
+            body,
+            diff,
+        } => {
+            let dir = std::env::temp_dir().join("xctx-preview");
+            std::fs::create_dir_all(&dir)?;
+            let safe: String = id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let file = dir.join(format!(
+                "card-{safe}.{}",
+                if *diff { "diff" } else { "txt" }
+            ));
+            std::fs::write(&file, body)?;
+            let language = if *diff { "diff" } else { "txt" };
+            PaneKindChoice::Command(pager_command(
+                &file.to_string_lossy(),
+                None,
+                Some((language, title)),
+            ))
+        }
+    })
+}
+
+/// A shell command paging `path` with line numbers: `bat` when it is on the PATH (the app bundles it), else
+/// `less -N`. With `line`, that line is highlighted (bat) and the pager opens a third of the way above it.
+/// `card` gives the language and the header's name for a card's body.
+fn pager_command(path: &str, line: Option<usize>, card: Option<(&str, &str)>) -> String {
+    let quoted = shell_single_quote(path);
+    let mut bat = String::from("bat --paging=always --style=numbers,header");
+    let mut less = String::from("less -N");
+    if let Some(n) = line {
+        // bat's header is one line above the file's first.
+        bat.push_str(&format!(
+            " --highlight-line {n} --pager {}",
+            shell_single_quote(&format!("less -R -j.3 +{}g", n + 1))
+        ));
+        less.push_str(&format!(" -j.3 +{n}g"));
+    }
+    if let Some((language, name)) = card {
+        bat.push_str(&format!(
+            " -l {language} --file-name {}",
+            shell_single_quote(name)
+        ));
+        less.insert_str(0, "LESS=-R ");
+    }
+    format!("if command -v bat >/dev/null 2>&1; then {bat} -- {quoted}; else {less} {quoted}; fi")
+}
+
+/// `path` as a `file://` URL, its bytes outside the unreserved set and `/` percent-encoded.
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                url.push(byte as char)
+            }
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
+/// The command a popped-out widgets pane runs: the harness's live view of the widget store in `dir`. If it fails,
+/// the pane stays open until Enter so the error can be read.
+fn widgets_watch_command(dir: &str) -> String {
+    format!(
+        "harness ui watch --dir {} || {{ printf '\\nharness ui watch exited with an error; press Enter to close.'; read _; }}",
+        shell_single_quote(dir)
+    )
+}
+
+/// `text` as one word for a POSIX shell: single-quoted, with each `'` written as `'\''`.
+fn shell_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// What a Hypomnema pane runs in the login shell. If it fails, the pane stays open until Enter so the error can
@@ -58,6 +162,9 @@ const HYPOMNEMA_COMMAND: &str =
 /// The script that installs Homebrew, if it is missing, and the tools in the bundled Brewfile. It waits for
 /// Enter itself before it exits.
 const SETUP_COMMAND: &str = "xctx-setup";
+
+/// How often, at most, a terminal's working directory is read again while it prints, for its tab's name.
+const CWD_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How far one resize key press moves a divider, as a fraction of its split.
 const RESIZE_STEP: f32 = 0.05;
@@ -78,7 +185,15 @@ pub(crate) struct Pane {
     /// The working directory last read from the terminal, for the title when the program set none and for new
     /// panes split from this one.
     pub(crate) cwd: Option<PathBuf>,
-    _subscription: Option<Subscription>,
+    /// Whether the xctx harness is running in it, as its terminal last reported; the tab is named for it then.
+    harness: bool,
+    /// When `cwd` was last read from the terminal by the output watcher.
+    cwd_checked: Option<std::time::Instant>,
+    /// Whether it is its tab's preview pane, which file links clicked under the harness show in.
+    pub(crate) preview: bool,
+    /// What its tab's status dot and icon show: what it did in the background and what program runs in it.
+    pub(crate) live: title_bar::PaneLive,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Pane {
@@ -88,16 +203,17 @@ impl Pane {
             body,
             title: None,
             cwd,
-            _subscription: None,
+            harness: false,
+            cwd_checked: None,
+            preview: false,
+            live: Default::default(),
+            _subscriptions: Vec::new(),
         }
     }
 
     /// The icon it shows in its tab: what runs in it.
     fn icon(&self) -> IconName {
-        match &self.body {
-            PaneBody::Browser(_) => IconName::Globe,
-            PaneBody::Terminal(_) => IconName::Terminal,
-        }
+        title_bar::kind_icon(self.kind())
     }
 
     /// The terminal it runs, when it is a terminal pane.
@@ -170,18 +286,6 @@ impl Tab {
         self.focused().map_or(IconName::Terminal, Pane::icon)
     }
 
-    /// Each pane's icon, title and whether it has the focus, in layout order: what the tab shows when it holds a
-    /// split, so every pane is visible in the bar and not only the focused one.
-    fn pane_labels(&self) -> Vec<(IconName, String, bool)> {
-        let focused = self.tree.focused();
-        self.tree
-            .panes()
-            .into_iter()
-            .filter_map(|id| Some((id, self.panes.get(&id)?)))
-            .map(|(id, pane)| (pane.icon(), pane_title(pane), id == focused))
-            .collect()
-    }
-
     /// The tab's title: its focused pane's.
     fn title(&self) -> String {
         self.focused()
@@ -189,58 +293,49 @@ impl Tab {
     }
 }
 
-/// What a tab shows of its panes: the one icon and title when it has a single pane, and with a split each pane's
-/// icon and title side by side, the focused one at full strength.
-fn tab_panes(tab: &Tab, active: bool, theme: &Theme) -> impl IntoElement {
-    let labels = tab.pane_labels();
-    let several = labels.len() > 1;
-    div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(Theme::SPACE_2)
-        .children(labels.into_iter().map(|(icon, title, focused)| {
-            // In a split, the focused pane is the one the tab stands for; the others are quieter.
-            let lit = active && (focused || !several);
-            div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(Theme::SPACE_1)
-                .opacity(if several && !focused { 0.65 } else { 1.0 })
-                .child(Icon::new(icon).size(IconSize::Xs).color(if lit {
-                    theme.accent
-                } else {
-                    theme.text_subtle
-                }))
-                .child(div().flex_1().min_w_0().truncate().child(title))
-        }))
+/// The menu a right click on tab `tab_id` opens.
+fn tab_menu(
+    menu: PopupMenu,
+    workspace: gpui::WeakEntity<Workspace>,
+    tab_id: TabId,
+    only_tab: bool,
+) -> PopupMenu {
+    let run = |run: fn(&mut Workspace, TabId, &mut Window, &mut Context<Workspace>)| {
+        let workspace = workspace.clone();
+        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+            let _ = workspace.update(cx, |this, cx| run(this, tab_id, window, cx));
+        }
+    };
+    menu.item(
+        PopupMenuItem::new("New Tab").on_click(run(|this, _, window, cx| this.new_tab(window, cx))),
+    )
+    .separator()
+    .item(PopupMenuItem::new("Close Tab").on_click(run(Workspace::close_tab)))
+    .item(
+        PopupMenuItem::new("Close Other Tabs")
+            .disabled(only_tab)
+            .on_click(run(Workspace::close_other_tabs)),
+    )
 }
 
-/// What a pane's header and its tab show: the program's title, else its working directory's name.
+/// What a pane's header and its tab show: see [`tabs::terminal_title`]; a browser shows its page's title.
 fn pane_title(pane: &Pane) -> String {
     if let PaneBody::Browser(browser) = &pane.body {
         return browser.title();
     }
-    if let Some(title) = pane.title.as_deref().filter(|t| !t.trim().is_empty()) {
-        return title.to_owned();
-    }
-    pane.cwd
-        .as_deref()
-        .map_or_else(|| "shell".to_owned(), directory_label)
+    tabs::program_title(
+        pane.title.as_deref(),
+        pane.live.program(),
+        pane.harness,
+        pane.cwd.as_deref(),
+        home_dir().as_deref(),
+    )
 }
 
 /// A short label for directory `path`: `~` for the home directory, else its last component.
+#[cfg(test)]
 fn directory_label(path: &Path) -> String {
-    if home_dir().is_some_and(|home| home == path) {
-        return "~".to_owned();
-    }
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+    tabs::directory_label(path, home_dir().as_deref())
 }
 
 /// The root view of the main window.
@@ -277,6 +372,8 @@ pub(crate) struct Workspace {
     pub(crate) agent_pages: crate::agent_browser::AgentPages,
     palette: Entity<CommandPalette>,
     palette_open: bool,
+    /// The title bar's own state: its scroll, the hover card, closing tabs and the git status it shows.
+    title_bar: title_bar::TitleBarState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -362,6 +459,7 @@ impl Workspace {
             agent_pages: Default::default(),
             palette,
             palette_open: false,
+            title_bar: Default::default(),
             _subscriptions: subscriptions,
         };
         // Put the bundled agent skills (Hypomnema) into the coding agents installed on this Mac.
@@ -384,6 +482,7 @@ impl Workspace {
             .detach();
         }
         workspace.offer_tools(cx);
+        workspace.start_title_bar(cx);
         workspace.new_tab_in(home_dir(), window, cx);
         workspace
     }
@@ -523,7 +622,7 @@ impl Workspace {
     fn spawn_script(
         &mut self,
         pane: PaneId,
-        command: &'static str,
+        command: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
@@ -570,11 +669,47 @@ impl Workspace {
                 this.on_terminal_event(pane, event, window, cx);
             },
         );
+        // The harness reports itself by notifying the view, not with an event: watch for it starting and stopping
+        // (a cheap check on each notify) so the tab and header can be named for it.
+        // The working directory is read again at most every `CWD_RECHECK` of output, so a tab follows `cd`.
+        let observer = cx.observe(&view, move |this, view, cx| {
+            let running = view.read(cx).harness_running();
+            let Some(pane) = this.pane_mut(pane) else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            let recheck = pane
+                .cwd_checked
+                .is_none_or(|checked| now.duration_since(checked) >= CWD_RECHECK);
+            if pane.harness == running && !recheck {
+                return;
+            }
+            let mut changed = pane.harness != running;
+            pane.harness = running;
+            if recheck || changed {
+                pane.cwd_checked = Some(now);
+                if let Some(cwd) = view.read(cx).session().working_directory()
+                    && pane.cwd.as_ref() != Some(&cwd)
+                {
+                    pane.cwd = Some(cwd);
+                    changed = true;
+                }
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+        // Each change to the terminal is a look at what it did, for its tab's status dot.
+        let activity = cx.observe(&view, move |this, _, cx| this.observe_activity(pane, cx));
         Some(Pane {
             body: PaneBody::Terminal(view),
             title: None,
             cwd,
-            _subscription: Some(subscription),
+            harness: false,
+            cwd_checked: None,
+            preview: false,
+            live: Default::default(),
+            _subscriptions: vec![subscription, observer, activity],
         })
     }
 
@@ -626,6 +761,7 @@ impl Workspace {
             PaneKindChoice::Shell => self.spawn_pane(pane, cwd, window, cx),
             PaneKindChoice::Browser(url) => self.spawn_browser(pane, url, window, cx),
             PaneKindChoice::Script(command) => self.spawn_script(pane, command, window, cx),
+            PaneKindChoice::Command(command) => self.spawn_script(pane, &command, window, cx),
         }
     }
 
@@ -884,6 +1020,7 @@ impl Workspace {
         let Some(index) = self.tab_index(tab_id) else {
             return;
         };
+        self.note_tab_closing(index);
         self.tabs.remove(index);
         if self.tabs.is_empty() {
             window.remove_window();
@@ -892,6 +1029,17 @@ impl Workspace {
         if index < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.focus_active_pane(window, cx);
+        cx.notify();
+    }
+
+    /// Close every tab but `tab_id`, and show it.
+    fn close_other_tabs(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_index(tab_id).is_none() {
+            return;
+        }
+        self.tabs.retain(|tab| tab.id == tab_id);
+        self.active = 0;
         self.focus_active_pane(window, cx);
         cx.notify();
     }
@@ -947,6 +1095,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
+        self.split_with_ratio(kind, axis, 0.5, window, cx)
+    }
+
+    /// Like [`Workspace::split_with`], with the focused pane keeping `ratio` of the space.
+    pub(crate) fn split_with_ratio(
+        &mut self,
+        kind: PaneKindChoice,
+        axis: SplitAxis,
+        ratio: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
         let Some(tab) = self.active_tab() else {
             let cwd = self.new_pane_cwd(cx);
             self.new_tab_of(kind, cwd, window, cx);
@@ -957,7 +1117,7 @@ impl Workspace {
         let pane_id = PaneId(self.fresh_id());
         let pane = self.spawn_kind(kind, pane_id, cwd, window, cx)?;
         let tab = &mut self.tabs[self.active];
-        let split = tab.tree.split(target, axis, pane_id, 0.5);
+        let split = tab.tree.split(target, axis, pane_id, ratio);
         match &split {
             Ok(_) => {
                 tab.panes.insert(pane_id, pane);
@@ -1112,9 +1272,99 @@ impl Workspace {
                 self.open_link(target, kind, working_dir.as_deref(), window, cx);
                 return;
             }
-            TerminalViewEvent::Bell => return,
+            TerminalViewEvent::OpenWidgets { dir } => {
+                self.open_widgets_pane(index, pane_id, dir, window, cx);
+                return;
+            }
+            TerminalViewEvent::OpenPreview { target } => {
+                self.open_preview(index, pane_id, target, window, cx);
+                return;
+            }
+            TerminalViewEvent::Bell => {
+                self.note_bell(pane_id, cx);
+                return;
+            }
         }
         cx.notify();
+    }
+
+    /// Pop a terminal's harness widgets out: split its pane side by side with one running `harness ui watch` on
+    /// the widget store in `dir`, and focus it.
+    fn open_widgets_pane(
+        &mut self,
+        tab_index: usize,
+        pane_id: PaneId,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dir.is_empty() {
+            self.error(
+                "the harness did not say where its widgets are kept".to_owned(),
+                cx,
+            );
+            return;
+        }
+        // The click went to the widget card, not the terminal, so the pane may not have the focus yet: split the
+        // pane that was clicked.
+        self.active = tab_index;
+        let _ = self.tabs[tab_index].tree.focus(pane_id);
+        let kind = PaneKindChoice::Command(widgets_watch_command(dir));
+        self.split_with(kind, SplitAxis::Horizontal, window, cx);
+    }
+
+    /// Show `target` in the preview pane of tab `tab_index`: the one it already has, made to show it, or a new
+    /// one split beside `pane_id` with [`PREVIEW_SHARE`] of the space. Text files and card bodies page in a
+    /// terminal, images open in a browser on their `file://` URL.
+    fn open_preview(
+        &mut self,
+        tab_index: usize,
+        pane_id: PaneId,
+        target: &PreviewTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = match preview_kind(target) {
+            Ok(kind) => kind,
+            Err(e) => {
+                self.error(format!("could not open the preview: {e}"), cx);
+                return;
+            }
+        };
+        self.active = tab_index;
+        let tab = &self.tabs[tab_index];
+        let existing = tab
+            .pane_ids()
+            .into_iter()
+            .find(|id| *id != pane_id && tab.panes.get(id).is_some_and(|p| p.preview));
+        let Some(preview) = existing else {
+            let _ = self.tabs[tab_index].tree.focus(pane_id);
+            if let Some(new) =
+                self.split_with_ratio(kind, SplitAxis::Horizontal, 1.0 - PREVIEW_SHARE, window, cx)
+                && let Some(pane) = self.pane_mut(new)
+            {
+                pane.preview = true;
+            }
+            return;
+        };
+        // A browser preview navigates to the next image; anything else gets a new body in the same place.
+        if let PaneKindChoice::Browser(Some(url)) = &kind
+            && matches!(
+                self.pane(preview).map(|p| &p.body),
+                Some(PaneBody::Browser(_))
+            )
+        {
+            self.browser_go(preview, url, cx);
+            self.focus_pane(preview, window, cx);
+            return;
+        }
+        let cwd = self.pane(pane_id).and_then(|p| p.cwd.clone());
+        let Some(mut pane) = self.spawn_kind(kind, preview, cwd, window, cx) else {
+            return;
+        };
+        pane.preview = true;
+        self.tabs[tab_index].panes.insert(preview, pane);
+        self.focus_pane(preview, window, cx);
     }
 
     /// ⌘-click on a link in a terminal: open a web link in the tab's browser pane, and a path that exists with its default
@@ -1401,270 +1651,6 @@ impl Workspace {
         }
     }
 
-    /// The title bar row: room for the traffic lights, the tabs, a new tab button and the palette pill. Its empty
-    /// parts move the window.
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx);
-        let reduced = MotionSettings::is_reduced(cx);
-        // Only while something is being dragged: a left-over from a drag that ended elsewhere shows nothing.
-        let drop = cx.has_active_drag().then_some(self.tab_drop).flatten();
-        let ghost = cx
-            .has_active_drag()
-            .then(|| self.drag_ghost.clone())
-            .flatten();
-        // Filled again as the tabs drawn in this frame are laid out; tabs that closed or merged leave nothing.
-        self.tab_bounds.borrow_mut().clear();
-        let tabs =
-            self.tabs
-                .iter()
-                .enumerate()
-                .map(|(index, tab)| {
-                    let active = index == self.active;
-                    let tab_id = tab.id;
-                    let joining = drop == Some(BarTarget::Join(tab_id));
-                    let lifted = ghost
-                        .as_ref()
-                        .is_some_and(|ghost| ghost.tab == Some(tab_id));
-                    let tab_bounds = self.tab_bounds.clone();
-                    let pane_count = tab.tree.panes().len();
-                    let hover = theme.hover;
-                    let (accent, accent_wash) = (theme.accent, theme.accent.alpha(0.16));
-                    let close_button = Button::new(("tab-close", tab_id.0), "")
-                        .icon(IconName::Close)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Compact)
-                        .tooltip(with_key_chord("Close tab", &CloseTab, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(tab_id, window, cx);
-                        }));
-                    // Inactive tabs show their close button only while the pointer is over the tab; the button stays
-                    // clickable, and the pointer is always over the tab when it is clicked.
-                    let close_slot = div().flex_none().child(close_button).when(!active, |slot| {
-                        slot.opacity(0.0)
-                            .group_hover("tab", |style| style.opacity(1.0))
-                    });
-                    let element = div()
-                        .id(("tab", tab_id.0))
-                        .debug_selector(move || format!("tab-{index}"))
-                        .group("tab")
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(Theme::SPACE_1)
-                        .h(px(28.0))
-                        .min_w(px(96.0))
-                        .max_w(px(if tab.panes.len() > 1 { 380.0 } else { 220.0 }))
-                        .pl(Theme::SPACE_2)
-                        .pr(Theme::SPACE_1)
-                        .rounded(Theme::RADIUS_MD)
-                        .cursor_pointer()
-                        .occlude()
-                        .text_size(Theme::TEXT_SM)
-                        .when(active, |tab| {
-                            tab.bg(theme.raised)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_color(theme.text)
-                                .font_weight(FontWeight::MEDIUM)
-                        })
-                        .when(!active, |tab| {
-                            tab.text_color(theme.text_muted)
-                                .hover(move |style| style.bg(hover))
-                        })
-                        .child(tab_panes(tab, active, &theme))
-                        .children(key_chord(&ActivateTab(index), cx).map(|keys| {
-                            div().flex_none().text_color(theme.text_subtle).child(keys)
-                        }))
-                        .child(close_slot)
-                        .when(active, |el| {
-                            el.child(tab_indicator(tab_id, theme.accent, reduced))
-                        })
-                        .when(joining, |el| {
-                            el.bg(accent_wash)
-                                .border_1()
-                                .border_color(accent)
-                                .shadow(vec![Theme::glow(accent.alpha(0.35), 1.0)])
-                        })
-                        // The tab being dragged leaves a dashed outline where it was.
-                        .when(lifted, |el| {
-                            el.bg(gpui::transparent_black())
-                                .border_1()
-                                .border_dashed()
-                                .border_color(theme.border_strong)
-                                .text_color(theme.text_subtle)
-                        })
-                        .on_drag(
-                            DraggedTab {
-                                id: tab_id.0,
-                                title: tab.title().into(),
-                                icon: tab.icon(),
-                                detail: if pane_count == 1 {
-                                    SharedString::from("Tab · 1 pane")
-                                } else {
-                                    format!("Tab · {pane_count} panes").into()
-                                },
-                            },
-                            |tab, _, _, cx| {
-                                cx.new(|_| {
-                                    DragPreview::new(tab.icon, tab.title.clone())
-                                        .detail(tab.detail.clone())
-                                })
-                            },
-                        )
-                        // Each tab records where it is laid out in this frame, before any drag event reads it, so the
-                        // strip judges the pointer against where the tabs really are now (after a gap opened or the
-                        // tabs moved), not where a previous event saw them.
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    tab_bounds.borrow_mut().insert(tab_id, bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.show_tab(tab_id, window, cx);
-                        }));
-                    if reduced {
-                        element.into_any_element()
-                    } else {
-                        // Keyed by the tab's stable id, so only a tab that was not drawn last frame plays it.
-                        element
-                            .with_animation(
-                                ("tab-enter", tab_id.0),
-                                spring_animation(SPRING_BOUNCY),
-                                |el, delta| {
-                                    el.opacity(opacity_for(delta.min(1.0)))
-                                        .left(offset_px(TAB_ENTER_OFFSET_PX, delta))
-                                },
-                            )
-                            .into_any_element()
-                    }
-                })
-                .collect::<Vec<_>>();
-        let mut tabs = tabs;
-        if let (Some(BarTarget::Slot(slot)), Some(ghost)) = (drop, ghost.as_ref()) {
-            tabs.insert(slot.min(tabs.len()), tab_gap(slot, ghost, &theme, reduced));
-        }
-        let hover = theme.hover;
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(Theme::SPACE_1)
-            .w_full()
-            .h(Theme::TITLE_BAR_HEIGHT)
-            .pl(Theme::TRAFFIC_LIGHT_INSET)
-            .pr(Theme::SPACE_2)
-            .border_b_1()
-            .border_color(theme.border_subtle)
-            // The whole row follows a drag, so the space before the first tab and after the last count as the gaps
-            // at the two ends.
-            .on_drag_move::<DraggedTab>(cx.listener(
-                |this, event: &DragMoveEvent<DraggedTab>, window, cx| {
-                    let Some(dragged) = event.dragged_item().downcast_ref::<DraggedTab>() else {
-                        return;
-                    };
-                    let id = TabId(dragged.id);
-                    let ghost = DragGhost {
-                        icon: dragged.icon,
-                        title: dragged.title.clone(),
-                        tab: Some(id),
-                    };
-                    let hit = if event.bounds.contains(&event.event.position) {
-                        this.bar_hit(f32::from(event.event.position.x), Some(id), None)
-                    } else {
-                        Some(None)
-                    };
-                    this.note_bar_drag(hit, ghost, window, cx);
-                },
-            ))
-            .on_drag_move::<DraggedPane>(cx.listener(
-                |this, event: &DragMoveEvent<DraggedPane>, window, cx| {
-                    let Some(dragged) = event.dragged_item().downcast_ref::<DraggedPane>() else {
-                        return;
-                    };
-                    let ghost = DragGhost {
-                        icon: dragged.icon,
-                        title: dragged.title.clone(),
-                        tab: None,
-                    };
-                    let hit = if event.bounds.contains(&event.event.position) {
-                        this.bar_hit(f32::from(event.event.position.x), None, Some(dragged.pane))
-                    } else {
-                        Some(None)
-                    };
-                    this.note_bar_drag(hit, ghost, window, cx);
-                },
-            ))
-            .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
-                this.drop_tab_on_bar(TabId(dragged.id), window, cx)
-            }))
-            .on_drop(cx.listener(|this, dragged: &DraggedPane, window, cx| {
-                this.drop_pane_on_bar(dragged.pane, window, cx)
-            }))
-            .child(
-                div()
-                    .id("tab-strip")
-                    .flex()
-                    .min_w_0()
-                    .flex_shrink_1()
-                    .h_full()
-                    .items_center()
-                    .gap(Theme::SPACE_1)
-                    .overflow_hidden()
-                    .children(tabs),
-            )
-            .child(
-                div().flex().flex_none().items_center().occlude().child(
-                    Button::new("tab-new", "")
-                        .icon(IconName::Plus)
-                        .variant(ButtonVariant::Ghost)
-                        .tooltip(with_key_chord("New tab", &NewTab, cx))
-                        .selector("tab-new")
-                        .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
-                ),
-            )
-            .child(window_drag_area("title-drag"))
-            .child(
-                div()
-                    .id("title-palette")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(Theme::SPACE_1)
-                    .h(px(26.0))
-                    .pl(Theme::SPACE_2)
-                    .pr(Theme::SPACE_1)
-                    .rounded(Theme::RADIUS_MD)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .occlude()
-                    .hover(move |style| style.bg(hover))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(IconSize::Xs)
-                            .color(theme.text_subtle),
-                    )
-                    .child(
-                        div()
-                            .text_size(Theme::TEXT_SM)
-                            .text_color(theme.text_subtle)
-                            .child("Commands"),
-                    )
-                    .children(key_chord(&TogglePalette, cx).map(|keys| keycap(keys, &theme)))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx))),
-            )
-            .into_any_element()
-    }
-
     /// The split view of the shown tab's panes.
     fn render_split(&self, tab: &Tab, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let panes = tab
@@ -1819,6 +1805,7 @@ impl Workspace {
             .child(
                 Button::new("banner-dismiss", "")
                     .icon(IconName::Close)
+                    .tooltip("Dismiss")
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Compact)
                     .on_click(cx.listener(|this, _, _, cx| this.dismiss_banner(cx))),
@@ -1844,87 +1831,11 @@ impl Workspace {
 /// How far, in pixels, the banner rises into place; the bouncy spring overshoots it.
 const BANNER_RISE_PX: f32 = 28.0;
 
-/// How far, in pixels, a newly opened tab starts to the left of its place; the bouncy spring overshoots past it.
-const TAB_ENTER_OFFSET_PX: f32 = -18.0;
-
-/// Horizontal inset of each end of the active tab's underline once it has settled.
-const TAB_INDICATOR_INSET_PX: f32 = 8.0;
-/// Where each end of the underline starts as it grows outwards from the middle of the tab.
-const TAB_INDICATOR_START_INSET_PX: f32 = 28.0;
-
 /// The empty state's fade-in.
 const EMPTY_FADE_DURATION: std::time::Duration = std::time::Duration::from_millis(360);
 
 /// How long a dragged tab or pane waits over a tab before that tab is shown.
 const HOVER_SWITCH_DELAY: std::time::Duration = std::time::Duration::from_millis(550);
-
-/// How wide the gap a drag opens in the tab strip grows.
-const TAB_GAP_WIDTH_PX: f32 = 132.0;
-
-/// The gap a drag opens in the tab strip where the dragged tab or pane would land, showing what it is. Keyed by the
-/// gap's position, so a gap that moves grows again in its new place while the tabs beside it slide over.
-fn tab_gap(slot: usize, ghost: &DragGhost, theme: &Theme, reduced: bool) -> AnyElement {
-    let gap = div()
-        .id(("tab-gap", slot))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(Theme::SPACE_1)
-        .h(px(28.0))
-        .px(Theme::SPACE_2)
-        .overflow_hidden()
-        .rounded(Theme::RADIUS_MD)
-        .border_1()
-        .border_dashed()
-        .border_color(theme.accent)
-        .bg(theme.accent.alpha(0.12))
-        .text_size(Theme::TEXT_SM)
-        .text_color(theme.accent)
-        .child(Icon::new(ghost.icon).size(IconSize::Xs).color(theme.accent))
-        .child(div().min_w_0().truncate().child(ghost.title.clone()));
-    let width = px(TAB_GAP_WIDTH_PX);
-    if reduced {
-        return gap.w(width).into_any_element();
-    }
-    gap.with_spring(
-        ("tab-gap-open", slot),
-        SpringAnimation::new(SPRING_SNAPPY).to(width).from(px(0.0)),
-        |gap, width| gap.w(width),
-    )
-    .into_any_element()
-}
-
-/// The accent underline of the active tab. Keyed by the tab id and only drawn while the tab is active, so its
-/// element state is dropped when another tab takes over and it grows in again each time this tab becomes active.
-fn tab_indicator(tab_id: TabId, accent: gpui::Hsla, reduced: bool) -> AnyElement {
-    let bar = div()
-        .id(("tab-indicator", tab_id.0))
-        .absolute()
-        .bottom(px(1.0))
-        .left(px(TAB_INDICATOR_INSET_PX))
-        .right(px(TAB_INDICATOR_INSET_PX))
-        .h(px(2.0))
-        .rounded(Theme::RADIUS_FULL)
-        .bg(accent);
-    if reduced {
-        return bar.into_any_element();
-    }
-    bar.with_animation(
-        ("tab-indicator-enter", tab_id.0),
-        spring_animation(SPRING_SNAPPY),
-        |el, delta| {
-            let inset =
-                px(
-                    lerp_unclamped(TAB_INDICATOR_START_INSET_PX, TAB_INDICATOR_INSET_PX, delta)
-                        .max(0.0),
-                );
-            el.opacity(opacity_for(delta.min(1.0)))
-                .left(inset)
-                .right(inset)
-        },
-    )
-    .into_any_element()
-}
 
 /// Run `action` on the workspace with the window, for an `on_action` listener.
 macro_rules! listen {
@@ -2065,10 +1976,11 @@ impl Render for Workspace {
             .bg(theme.chrome)
             .text_color(theme.text)
             .text_size(Theme::TEXT_MD)
-            .child(self.render_tab_bar(cx))
+            .child(self.render_title_bar(window, cx))
             // Edge to edge: the panes take everything under the tab row.
             .child(div().flex_1().min_h_0().child(body))
             .children(self.render_banner(cx))
+            .children(self.render_tab_card(window, cx))
             .child(self.palette.clone())
             // Last, so it runs after every browser pane placed its page this frame: hide the pages none placed.
             .child(self.browser_frame_end())
@@ -2135,6 +2047,59 @@ fn banner_replaces(current: Option<&StatusBanner>, new: &StatusBanner) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_page_text_with_bat_and_show_images_in_the_browser() {
+        let text = preview_kind(&PreviewTarget::Text {
+            path: "/tmp/a b.rs".into(),
+            line: Some(12),
+        })
+        .unwrap();
+        assert_eq!(
+            text,
+            PaneKindChoice::Command(
+                "if command -v bat >/dev/null 2>&1; then bat --paging=always --style=numbers,header \
+                 --highlight-line 12 --pager 'less -R -j.3 +13g' -- '/tmp/a b.rs'; \
+                 else less -N -j.3 +12g '/tmp/a b.rs'; fi"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            preview_kind(&PreviewTarget::Image {
+                path: "/Users/me/my shot.png".into()
+            })
+            .unwrap(),
+            PaneKindChoice::Browser(Some("file:///Users/me/my%20shot.png".to_owned()))
+        );
+        let card = preview_kind(&PreviewTarget::Card {
+            id: "c/1".into(),
+            title: "edit · src/a.rs".into(),
+            body: "-a\n+b\n".into(),
+            diff: true,
+        })
+        .unwrap();
+        let file = std::env::temp_dir().join("xctx-preview/card-c_1.diff");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "-a\n+b\n");
+        let PaneKindChoice::Command(command) = card else {
+            panic!("a card pages in a terminal");
+        };
+        assert!(
+            command.contains("-l diff --file-name 'edit · src/a.rs'"),
+            "{command}"
+        );
+        assert!(command.contains(&*file.to_string_lossy()));
+    }
+
+    #[test]
+    fn the_widgets_pane_runs_harness_ui_watch_on_the_quoted_dir() {
+        assert_eq!(shell_single_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_single_quote("it's"), "'it'\\''s'");
+        let command = widgets_watch_command("/Users/me/it's here");
+        assert!(
+            command.starts_with("harness ui watch --dir '/Users/me/it'\\''s here' || "),
+            "{command}"
+        );
+    }
 
     #[test]
     fn an_info_banner_does_not_replace_an_error() {

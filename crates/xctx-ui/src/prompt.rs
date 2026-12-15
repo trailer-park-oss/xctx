@@ -401,6 +401,9 @@ fn command_for(keystroke: &Keystroke, multiline: bool) -> Option<PromptCommand> 
     Some(Edit(edit))
 }
 
+/// The line height of a [`PromptInput::dense`] input.
+const DENSE_LINE_HEIGHT: f32 = 18.0;
+
 /// A text input view. Create it with `cx.new(|cx| PromptInput::new(cx).placeholder("..."))`, subscribe to its
 /// [`PromptEvent`]s, and focus it with [`Focusable::focus_handle`].
 ///
@@ -418,6 +421,8 @@ pub struct PromptInput {
     borderless: bool,
     /// Whether the input uses body-sized text and compact vertical padding.
     compact: bool,
+    /// Whether the input uses small text and almost no padding, to sit inside a list row.
+    dense: bool,
 }
 
 impl EventEmitter<PromptEvent> for PromptInput {}
@@ -439,6 +444,7 @@ impl PromptInput {
             submit_blank: false,
             borderless: false,
             compact: false,
+            dense: false,
         }
     }
 
@@ -471,6 +477,13 @@ impl PromptInput {
     /// Use body-sized text (`TEXT_MD`) and tighter vertical padding for inline toolbars and composers.
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
+        self
+    }
+
+    /// Use small text (`TEXT_SM`) on an 18px line with tight padding, for an input that edits a row of a list
+    /// in place.
+    pub fn dense(mut self, dense: bool) -> Self {
+        self.dense = dense;
         self
     }
 
@@ -545,7 +558,12 @@ impl Render for PromptInput {
         let focused = self.focus_handle.is_focused(window);
         let borderless = self.borderless;
         let caret_color = theme.accent;
-        let line_height = window.line_height();
+        let dense = self.dense;
+        let line_height = if dense {
+            px(DENSE_LINE_HEIGHT)
+        } else {
+            window.line_height()
+        };
 
         let draft = self.buffer.text.clone();
         let cursor = self.buffer.cursor();
@@ -663,24 +681,35 @@ impl Render for PromptInput {
             .flex_col()
             .items_start()
             .w_full()
-            .min_h(if self.compact { px(30.0) } else { px(40.0) })
+            .when(!dense, |input| {
+                input.min_h(if self.compact { px(30.0) } else { px(40.0) })
+            })
             .when(!self.borderless, |input| {
                 input
-                    .px(Theme::SPACE_3)
+                    .px(if dense {
+                        Theme::SPACE_1 + px(2.0)
+                    } else {
+                        Theme::SPACE_3
+                    })
                     .rounded(Theme::RADIUS_MD)
                     .border_1()
                     .bg(theme.raised)
             })
-            .py(if self.compact {
+            .py(if dense {
+                px(1.0)
+            } else if self.compact {
                 px(5.0)
             } else {
                 Theme::SPACE_2 + px(2.0)
             })
-            .text_size(if self.compact {
+            .text_size(if dense {
+                Theme::TEXT_SM
+            } else if self.compact {
                 Theme::TEXT_MD
             } else {
                 Theme::TEXT_LG
             })
+            .when(dense, |input| input.line_height(px(DENSE_LINE_HEIGHT)))
             .cursor_text()
             .child(body)
             .with_spring(

@@ -7,6 +7,7 @@ mod control;
 mod engine;
 mod keymap;
 mod logo;
+mod tab_status;
 mod tabs;
 mod theme;
 mod ui_prefs;

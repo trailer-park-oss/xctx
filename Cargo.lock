@@ -8653,6 +8653,8 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "polling",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -8661,8 +8663,12 @@ dependencies = [
 name = "xctx-term-view"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "gpui-pre",
+ "imagesize 0.14.0",
+ "serde_json",
+ "unicode-segmentation",
  "xctx-term",
  "xctx-ui",
 ]

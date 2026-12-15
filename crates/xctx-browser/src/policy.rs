@@ -23,9 +23,36 @@ pub fn user_may_open(url: &str) -> Result<()> {
     }
 }
 
+/// Whether `url` is a `file:` URL on this Mac (no host, or `localhost`).
+pub fn is_local_file_url(url: &str) -> bool {
+    Url::parse(url.trim()).is_ok_and(|parsed| {
+        parsed.scheme() == "file"
+            && matches!(parsed.host_str(), None | Some("") | Some("localhost"))
+    })
+}
+
+/// Whether the app itself (not a page, nor the user's typing) may open `url` in the browser pane: anything
+/// [`user_may_open`] allows, and local `file:` URLs, which the app opens to preview a file the user clicked.
+pub fn app_may_open(url: &str) -> Result<()> {
+    if is_local_file_url(url) {
+        return Ok(());
+    }
+    user_may_open(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_may_open_local_files_but_not_remote_ones() {
+        assert_eq!(app_may_open("file:///Users/me/shot.png"), Ok(()));
+        assert_eq!(app_may_open("file://localhost/tmp/a%20b.svg"), Ok(()));
+        assert_eq!(app_may_open("https://example.com/"), Ok(()));
+        assert!(app_may_open("file://server/share/x.png").is_err());
+        assert!(app_may_open("javascript:alert(1)").is_err());
+        assert!(!is_local_file_url("https://example.com/"));
+    }
 
     #[test]
     fn the_user_may_browse_any_web_page_but_not_other_schemes() {

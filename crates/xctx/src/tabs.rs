@@ -3,6 +3,7 @@
 //! or a window.
 
 use std::fmt;
+use std::path::Path;
 
 use xctx_layout::{DropEdge, LayoutError, PaneId, PaneTree};
 
@@ -73,6 +74,68 @@ pub(crate) fn bar_target(spans: &[(TabId, f32, f32)], x: f32) -> Option<BarTarge
         Some(slot) => BarTarget::Slot(slot),
         None => BarTarget::Join(*id),
     })
+}
+
+/// A short label for directory `path`: `~` for the home directory, else its last component (the whole path for
+/// `/`).
+pub(crate) fn directory_label(path: &Path, home: Option<&Path>) -> String {
+    if home.is_some_and(|home| home == path) {
+        return "~".to_owned();
+    }
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// What a terminal pane is called in its tab and header: `harness · <folder>` while the xctx harness runs in it
+/// (the title a shell set before it started would be stale), else the title the program set (OSC 0/2), else its
+/// working directory's name, else `shell`.
+pub(crate) fn terminal_title(
+    program_title: Option<&str>,
+    harness: bool,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    let folder = cwd.map(|cwd| directory_label(cwd, home));
+    if harness {
+        return match folder {
+            Some(folder) => format!("harness · {folder}"),
+            None => "harness".to_owned(),
+        };
+    }
+    if let Some(title) = program_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_owned();
+    }
+    folder.unwrap_or_else(|| "shell".to_owned())
+}
+
+/// Like [`terminal_title`], for a terminal whose foreground program is `program` (a full-screen program such as
+/// `htop`, `None` at the shell): the program's own title when it set one naming it, else `<program> · <folder>`,
+/// as a title the shell set before the program started would be stale.
+pub(crate) fn program_title(
+    program_title: Option<&str>,
+    program: Option<&str>,
+    harness: bool,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    let Some(program) = program.filter(|_| !harness) else {
+        return terminal_title(program_title, harness, cwd, home);
+    };
+    if let Some(title) = program_title
+        .map(str::trim)
+        .filter(|title| title.to_lowercase().contains(&program.to_lowercase()))
+    {
+        return title.to_owned();
+    }
+    match cwd.map(|cwd| directory_label(cwd, home)) {
+        Some(folder) => format!("{program} · {folder}"),
+        None => program.to_owned(),
+    }
 }
 
 /// Why a merge or a move did not happen. The tabs are unchanged in every case.
@@ -862,6 +925,52 @@ mod tests {
         assert!(detach_pane(&mut tabs, &mut 0, PaneId(12), TabId(5), 1).is_ok());
         assert_eq!(locate(&tabs, PaneId(12)), Some(1));
         assert_eq!(locate(&tabs, PaneId(11)), Some(0));
+    }
+
+    #[test]
+    fn a_terminal_is_named_for_the_harness_then_the_program_then_its_folder() {
+        let home = Path::new("/Users/me");
+        let repo = Path::new("/Users/me/src/xctx");
+        let title = |osc, harness, cwd| terminal_title(osc, harness, cwd, Some(home));
+        // The harness wins over a title the shell set before it started.
+        assert_eq!(title(Some("zsh"), true, Some(repo)), "harness · xctx");
+        assert_eq!(title(None, true, Some(home)), "harness · ~");
+        assert_eq!(title(None, true, None), "harness");
+        // Then the program's own title, trimmed; a blank one does not count.
+        assert_eq!(
+            title(Some("  vim main.rs "), false, Some(repo)),
+            "vim main.rs"
+        );
+        assert_eq!(title(Some("   "), false, Some(repo)), "xctx");
+        // Then the folder: its name, `~` only for home itself.
+        assert_eq!(title(None, false, Some(repo)), "xctx");
+        assert_eq!(title(None, false, Some(home)), "~");
+        assert_eq!(title(None, false, Some(Path::new("/"))), "/");
+        assert_eq!(title(None, false, None), "shell");
+        // With no home known, a folder is never `~`.
+        assert_eq!(terminal_title(None, false, Some(home), None), "me");
+    }
+
+    #[test]
+    fn a_full_screen_program_names_its_tab_unless_the_harness_runs() {
+        let home = Path::new("/Users/me");
+        let repo = Path::new("/Users/me/src/xctx");
+        let title =
+            |osc, program, harness| program_title(osc, program, harness, Some(repo), Some(home));
+        // The shell's stale title gives way to the program.
+        assert_eq!(
+            title(Some("~/src/xctx"), Some("htop"), false),
+            "htop · xctx"
+        );
+        // A title the program set itself, naming it, is kept.
+        assert_eq!(
+            title(Some("main.rs (~/src/xctx) - NVIM"), Some("nvim"), false),
+            "main.rs (~/src/xctx) - NVIM"
+        );
+        // At the shell, or under the harness, the usual rules apply.
+        assert_eq!(title(Some("zsh"), None, false), "zsh");
+        assert_eq!(title(None, Some("node"), true), "harness · xctx");
+        assert_eq!(program_title(None, Some("k9s"), false, None, None), "k9s");
     }
 
     #[test]

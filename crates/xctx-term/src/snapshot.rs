@@ -334,11 +334,18 @@ pub struct SelectionSpan {
     pub start: ViewportPoint,
     /// Last selected cell (row-major order), inclusive.
     pub end: ViewportPoint,
+    /// A rectangular (Option-drag) selection: the same columns `start.col..=end.col` on every
+    /// row from `start.row` to `end.row`.
+    pub block: bool,
 }
 
 impl SelectionSpan {
     /// Whether the cell at `row`, `col` is selected.
     pub fn contains(&self, row: usize, col: usize) -> bool {
+        if self.block {
+            return (self.start.row..=self.end.row).contains(&row)
+                && (self.start.col..=self.end.col).contains(&col);
+        }
         let point = (row, col);
         (self.start.row, self.start.col) <= point && point <= (self.end.row, self.end.col)
     }
@@ -461,6 +468,7 @@ mod tests {
         let span = SelectionSpan {
             start: ViewportPoint::new(1, 5),
             end: ViewportPoint::new(2, 2),
+            block: false,
         };
         assert!(!span.contains(1, 4));
         assert!(span.contains(1, 5));
@@ -468,5 +476,13 @@ mod tests {
         assert!(span.contains(2, 0));
         assert!(span.contains(2, 2));
         assert!(!span.contains(2, 3));
+        let block = SelectionSpan {
+            start: ViewportPoint::new(1, 2),
+            end: ViewportPoint::new(2, 5),
+            block: true,
+        };
+        assert!(!block.contains(1, 79));
+        assert!(block.contains(2, 2));
+        assert!(!block.contains(2, 1));
     }
 }

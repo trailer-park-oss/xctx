@@ -5,6 +5,7 @@
 //! Multi-line card bodies are standard base64-encoded so control characters never break framing.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
 
 const FIELD_SEP: u8 = 0x1f;
 
@@ -45,6 +46,33 @@ pub struct HarnessComposer {
     pub modal_title: String,
     pub images: Vec<String>,
     pub flash: String,
+    /// Character index of the selection anchor, when text is selected. The selection is
+    /// `min(anchor, cursor)..max(anchor, cursor)`.
+    pub anchor: Option<usize>,
+}
+
+impl HarnessComposer {
+    /// The selected character range, if a non-empty selection exists.
+    pub fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = self.anchor?;
+        let range = anchor.min(self.cursor)..anchor.max(self.cursor);
+        (!range.is_empty()).then_some(range)
+    }
+
+    /// The selected text, if any (empty for secret input, which is never exposed).
+    pub fn selected_text(&self) -> Option<String> {
+        if self.secret {
+            return None;
+        }
+        let range = self.selection()?;
+        Some(
+            self.text
+                .chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect(),
+        )
+    }
 }
 
 /// One visible row in an active harness picker modal (e.g. `/model`, `/login`, `/key`).
@@ -70,12 +98,92 @@ pub struct HarnessPicker {
     pub items: Vec<HarnessPickerItem>,
 }
 
+/// What a widget is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessWidgetKind {
+    /// A checklist of items.
+    #[default]
+    Todo,
+    /// Free text.
+    Note,
+    /// A bar filled to `value`.
+    Progress,
+}
+
+/// Where one checklist item stands. Unknown values read as `Todo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessWidgetItemStatus {
+    Doing,
+    Done,
+    // Last, as `serde(other)` requires.
+    #[default]
+    #[serde(other)]
+    Todo,
+}
+
+impl HarnessWidgetItemStatus {
+    /// The status a click moves the item to: todo → doing → done → todo.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Todo => Self::Doing,
+            Self::Doing => Self::Done,
+            Self::Done => Self::Todo,
+        }
+    }
+}
+
+/// One row of a todo widget.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HarnessWidgetItem {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: HarnessWidgetItemStatus,
+}
+
+/// One small live widget the agent keeps on screen (todo list, note, progress bar).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HarnessWidget {
+    pub id: String,
+    #[serde(default)]
+    pub kind: HarnessWidgetKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub items: Vec<HarnessWidgetItem>,
+    #[serde(default)]
+    pub text: String,
+    /// Progress fraction, clamped to `0.0..=1.0` when parsed (never NaN).
+    #[serde(default)]
+    pub value: f32,
+    /// `"agent"` or `"user"`: who last changed it.
+    #[serde(default)]
+    pub by: String,
+}
+
+// `value` is clamped and finite after parsing (JSON has no NaN), so equality is total.
+impl Eq for HarnessWidget {}
+
+/// Every widget the harness shows for this session, and the store directory they live in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct HarnessWidgets {
+    /// The harness's widget store directory, for `harness ui watch --dir`.
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub widgets: Vec<HarnessWidget>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessUiEvent {
     Status(HarnessStatus),
     Card(HarnessCard),
     Composer(HarnessComposer),
     Picker(Option<HarnessPicker>),
+    /// The full widget set; an empty list means none are shown.
+    Widgets(HarnessWidgets),
     Clear,
 }
 
@@ -85,6 +193,20 @@ impl HarnessUiEvent {
         let kind = std::str::from_utf8(fields.next()?).ok()?;
         match kind {
             "clear" => Some(Self::Clear),
+            "widgets" => {
+                let encoded = field_str(fields.next()?)?;
+                let raw = STANDARD.decode(encoded.trim().as_bytes()).ok()?;
+                let mut widgets: HarnessWidgets = serde_json::from_slice(&raw).ok()?;
+                widgets.widgets.retain(|w| !w.id.is_empty());
+                for widget in &mut widgets.widgets {
+                    widget.value = if widget.value.is_finite() {
+                        widget.value.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                Some(Self::Widgets(widgets))
+            }
             "status" => {
                 let model = field_str(fields.next()?)?;
                 let branch = field_str(fields.next()?)?;
@@ -136,6 +258,7 @@ impl HarnessUiEvent {
                     images_raw.split('|').map(str::to_owned).collect()
                 };
                 let flash = field_str(fields.next().unwrap_or(b""))?;
+                let anchor = field_str(fields.next().unwrap_or(b""))?.trim().parse().ok();
                 Some(Self::Composer(HarnessComposer {
                     text,
                     cursor,
@@ -144,6 +267,7 @@ impl HarnessUiEvent {
                     modal_title,
                     images,
                     flash,
+                    anchor,
                 }))
             }
             "picker" => {
@@ -243,10 +367,12 @@ mod tests {
                 modal_title: String::new(),
                 images: vec!["[Image #1: a.png]".into(), "[Image #2: b.png]".into()],
                 flash: "Pasted".into(),
+                anchor: None,
             }))
         );
 
-        let rows = STANDARD.encode("0\tcursor/auto-smart\t✓ 300k\n1\tcursor/grok-4.7\t✓ 256k · current");
+        let rows =
+            STANDARD.encode("0\tcursor/auto-smart\t✓ 300k\n1\tcursor/grok-4.7\t✓ 256k · current");
         let picker = format!("picker\x1fSelect model\x1f2\x1f1696\x1f0\x1f1688\x1f{rows}");
         assert_eq!(
             HarnessUiEvent::parse(picker.as_bytes()),
@@ -274,5 +400,114 @@ mod tests {
             HarnessUiEvent::parse(b"picker"),
             Some(HarnessUiEvent::Picker(None))
         );
+    }
+
+    fn widgets_payload(json: &str) -> Vec<u8> {
+        format!("widgets\x1f{}", STANDARD.encode(json)).into_bytes()
+    }
+
+    #[test]
+    fn parses_widgets() {
+        let json = r#"{"dir": "/tmp/w", "widgets": [
+            {"id": "ship-it", "kind": "todo", "title": "Ship it", "by": "agent",
+             "items": [{"text": "a", "status": "done"}, {"text": "b", "status": "doing"},
+                       {"text": "c", "status": "todo"}, {"text": "d", "status": "weird"}, {"text": "e"}]},
+            {"id": "n", "kind": "note", "title": "Note", "text": "hello\nworld"},
+            {"id": "p", "kind": "progress", "title": "Build", "value": 1.7},
+            {"id": "", "kind": "note"}
+        ]}"#;
+        let Some(HarnessUiEvent::Widgets(w)) = HarnessUiEvent::parse(&widgets_payload(json)) else {
+            panic!("widgets did not parse");
+        };
+        assert_eq!(w.dir, "/tmp/w");
+        assert_eq!(w.widgets.len(), 3, "a widget with no id is dropped");
+        let todo = &w.widgets[0];
+        assert_eq!(todo.kind, HarnessWidgetKind::Todo);
+        assert_eq!(todo.title, "Ship it");
+        assert_eq!(todo.by, "agent");
+        use HarnessWidgetItemStatus::*;
+        assert_eq!(
+            todo.items.iter().map(|i| i.status).collect::<Vec<_>>(),
+            [Done, Doing, Todo, Todo, Todo]
+        );
+        assert_eq!(w.widgets[1].kind, HarnessWidgetKind::Note);
+        assert_eq!(w.widgets[1].text, "hello\nworld");
+        assert_eq!(w.widgets[2].kind, HarnessWidgetKind::Progress);
+        assert_eq!(w.widgets[2].value, 1.0, "value is clamped");
+
+        assert_eq!(
+            HarnessUiEvent::parse(&widgets_payload(r#"{"dir": "/tmp/w", "widgets": []}"#)),
+            Some(HarnessUiEvent::Widgets(HarnessWidgets {
+                dir: "/tmp/w".into(),
+                widgets: vec![],
+            }))
+        );
+        assert_eq!(Todo.next(), Doing);
+        assert_eq!(Doing.next(), Done);
+        assert_eq!(Done.next(), Todo);
+    }
+
+    #[test]
+    fn malformed_widgets_are_ignored() {
+        assert_eq!(HarnessUiEvent::parse(b"widgets"), None, "no field");
+        assert_eq!(HarnessUiEvent::parse(b"widgets\x1f!!!not base64"), None);
+        assert_eq!(HarnessUiEvent::parse(&widgets_payload("{not json")), None);
+        assert_eq!(
+            HarnessUiEvent::parse(&widgets_payload(r#"{"widgets": "nope"}"#)),
+            None
+        );
+        assert_eq!(
+            HarnessUiEvent::parse(&widgets_payload(r#"{"widgets": [{"kind": "todo"}]}"#)),
+            None,
+            "id is required"
+        );
+        assert_eq!(
+            HarnessUiEvent::parse(&widgets_payload(
+                r#"{"widgets": [{"id": "x", "kind": "chart"}]}"#
+            )),
+            None,
+            "unknown kind"
+        );
+    }
+
+    #[test]
+    fn composer_anchor_is_optional() {
+        let text = STANDARD.encode("hello brave world");
+        let base = format!("composer\x1f{text}\x1f11\x1f0\x1f\x1f\x1f\x1f");
+        // No 8th field (older harness): no selection.
+        let Some(HarnessUiEvent::Composer(c)) = HarnessUiEvent::parse(base.as_bytes()) else {
+            panic!("composer did not parse");
+        };
+        assert_eq!(c.anchor, None);
+        assert_eq!(c.selection(), None);
+        // Empty 8th field: no selection.
+        let empty = format!("{base}\x1f");
+        let Some(HarnessUiEvent::Composer(c)) = HarnessUiEvent::parse(empty.as_bytes()) else {
+            panic!("composer did not parse");
+        };
+        assert_eq!(c.anchor, None);
+        // Anchor before the cursor selects "brave".
+        let selected = format!("{base}\x1f6");
+        let Some(HarnessUiEvent::Composer(c)) = HarnessUiEvent::parse(selected.as_bytes()) else {
+            panic!("composer did not parse");
+        };
+        assert_eq!(c.anchor, Some(6));
+        assert_eq!(c.selection(), Some(6..11));
+        assert_eq!(c.selected_text().as_deref(), Some("brave"));
+        // Anchor after the cursor gives the same range; anchor == cursor is no selection.
+        let reversed = HarnessComposer {
+            cursor: 6,
+            anchor: Some(11),
+            ..c.clone()
+        };
+        assert_eq!(reversed.selection(), Some(6..11));
+        let collapsed = HarnessComposer {
+            anchor: Some(11),
+            ..c.clone()
+        };
+        assert_eq!(collapsed.selection(), None);
+        // Secret input never exposes its selected text.
+        let secret = HarnessComposer { secret: true, ..c };
+        assert_eq!(secret.selected_text(), None);
     }
 }

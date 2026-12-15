@@ -6,9 +6,13 @@ description = "GPUI view for an xctx-term session: grid rendering, keyboard, mou
 
 [dependencies]
 futures = "0.3"
+imagesize = "0.14"
+serde_json = "1"
+unicode-segmentation = "1"
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 xctx-term = { path = "../xctx-term" }
 xctx-ui = { path = "../xctx-ui" }
 
 [dev-dependencies]
+base64 = "0.22"
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
