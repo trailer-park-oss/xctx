@@ -218,6 +218,8 @@ pub struct TerminalView {
     open_harness_card: Option<String>,
     /// The harness's live widgets (todo, note, progress), pinned to the top of the pane.
     harness_widgets: Option<xctx_term::HarnessWidgets>,
+    /// Live subagent snapshots reported by this parent harness (`OSC 7772;agents`).
+    harness_agents: Vec<xctx_term::HarnessAgent>,
     /// Widgets folded to their header; local to this view.
     folded_widgets: HashSet<String>,
     /// Progress bars animating from their previous value.
@@ -406,6 +408,7 @@ impl TerminalView {
             harness_cards: Vec::new(),
             open_harness_card: None,
             harness_widgets: None,
+            harness_agents: Vec::new(),
             folded_widgets: HashSet::new(),
             widget_bars: HashMap::new(),
             widget_bar_generation: 0,
@@ -603,6 +606,9 @@ impl TerminalView {
                     xctx_term::HarnessUiEvent::Widgets(widgets) => {
                         self.set_harness_widgets(widgets);
                     }
+                    xctx_term::HarnessUiEvent::Agents(agents) => {
+                        self.harness_agents = agents;
+                    }
                     xctx_term::HarnessUiEvent::Clear => {
                         self.harness_status = None;
                         self.harness_composer = xctx_term::HarnessComposer::default();
@@ -611,6 +617,7 @@ impl TerminalView {
                         self.open_harness_card = None;
                         self.harness_effort_menu = false;
                         self.clear_harness_widgets();
+                        self.harness_agents.clear();
                     }
                 }
                 cx.notify();
@@ -624,6 +631,7 @@ impl TerminalView {
                 self.open_harness_card = None;
                 self.harness_effort_menu = false;
                 self.clear_harness_widgets();
+                self.harness_agents.clear();
                 cx.emit(TerminalViewEvent::Exited(status.and_then(|s| s.code())));
                 cx.notify();
             }
@@ -3752,6 +3760,22 @@ impl TerminalView {
     /// Whether the harness shows widget cards (todo, note, progress) in this terminal.
     pub fn has_harness_widgets(&self) -> bool {
         self.harness_widgets.is_some()
+    }
+
+    /// Live subagent snapshots reported by this parent harness (`OSC 7772;agents`).
+    pub fn harness_agents(&self) -> &[xctx_term::HarnessAgent] {
+        &self.harness_agents
+    }
+
+    /// Sends a subagent control action (`stop`, `merge`, `discard`) as a bracketed paste
+    /// (`__xctx_agent__:{"action":"...","id":"UUID"}`) to this owner harness terminal.
+    ///
+    /// Returns `false` if `id` is not a valid canonical UUID or writing to the PTY fails.
+    pub fn send_agent_action(&self, action: xctx_term::HarnessAgentAction, id: &str) -> bool {
+        let Some(bytes) = xctx_term::encode_agent_action_paste(action, id) else {
+            return false;
+        };
+        self.session.write(&bytes).is_ok()
     }
 }
 

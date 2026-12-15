@@ -50,6 +50,19 @@ pub struct DraggedTab {
     pub detail: SharedString,
 }
 
+/// A subagent card being dragged from a tab's Deck to pin it into a split or tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraggedAgent {
+    /// The tab whose Deck owns this agent.
+    pub tab_id: u64,
+    /// The subagent's validated canonical UUID.
+    pub agent_id: String,
+    /// Display title shown on the drag chip.
+    pub title: SharedString,
+    /// Detail line shown under the title on the drag card.
+    pub detail: SharedString,
+}
+
 /// The card that follows the pointer during a drag: an icon tile, the title and a detail line on a raised surface
 /// with an accent edge. Build one with `cx.new(|_| DragPreview::new(..))` in an `on_drag` constructor; it stays
 /// under the pointer where the drag picked it up.

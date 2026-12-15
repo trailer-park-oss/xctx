@@ -4,6 +4,7 @@
 mod agent_browser;
 mod browser;
 mod control;
+mod deck;
 mod engine;
 mod keymap;
 mod logo;

@@ -176,6 +176,118 @@ pub struct HarnessWidgets {
     pub widgets: Vec<HarnessWidget>,
 }
 
+/// Lifecycle state of one subagent reported by a parent harness session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessAgentState {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+    NeedsYou,
+}
+
+impl HarnessAgentState {
+    /// Whether the subagent is finished and belongs in the Done pile.
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Stopped)
+    }
+
+    /// Whether the subagent is still live (`Running` or `NeedsYou`).
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::NeedsYou)
+    }
+
+    /// Human-readable status label for badges and accessible descriptions.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::NeedsYou => "Needs you",
+        }
+    }
+
+    /// Urgency rank for spine stacking so the card that most needs attention sits at the front.
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::NeedsYou => 4,
+            Self::Failed => 3,
+            Self::Running => 2,
+            Self::Done => 1,
+            Self::Stopped => 0,
+        }
+    }
+}
+
+/// One subagent snapshot emitted by a parent harness via `OSC 7772;agents\x1f<base64 json>`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct HarnessAgent {
+    /// Canonical UUID string (`8-4-4-4-12` hex digits), validated on parse.
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub task: String,
+    pub state: HarnessAgentState,
+    /// Accumulated cost in USD; clamped to finite `>= 0.0` on parse.
+    #[serde(default)]
+    pub cost: f64,
+}
+
+// `cost` is finite and non-negative after parsing (JSON has no NaN), so equality is total.
+impl Eq for HarnessAgent {}
+
+/// Control action sent back to the owner harness terminal as a bracketed paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HarnessAgentAction {
+    Stop,
+    Merge,
+    Discard,
+}
+
+impl HarnessAgentAction {
+    /// Wire name inside `__xctx_agent__:{"action":...,"id":...}`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Merge => "merge",
+            Self::Discard => "discard",
+        }
+    }
+}
+
+/// Returns whether `id` is a canonical 36-character ASCII UUID (`8-4-4-4-12` hex digits).
+///
+/// Only validated UUIDs may be passed to `harness attach <UUID>` or `__xctx_agent__:` control
+/// messages; anything else is rejected to prevent injection or malformed commands.
+pub fn is_valid_agent_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Encodes a subagent control action as the bracketed paste expected by the parent harness:
+/// `ESC[200~__xctx_agent__:{"action":"<action>","id":"<UUID>"}ESC[201~`.
+///
+/// Returns `None` if `id` is not a valid canonical UUID.
+pub fn encode_agent_action_paste(action: HarnessAgentAction, id: &str) -> Option<Vec<u8>> {
+    if !is_valid_agent_uuid(id) {
+        return None;
+    }
+    let payload = format!(
+        "\x1b[200~__xctx_agent__:{{\"action\":\"{}\",\"id\":\"{id}\"}}\x1b[201~",
+        action.as_str()
+    );
+    Some(payload.into_bytes())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessUiEvent {
     Status(HarnessStatus),
@@ -184,6 +296,8 @@ pub enum HarnessUiEvent {
     Picker(Option<HarnessPicker>),
     /// The full widget set; an empty list means none are shown.
     Widgets(HarnessWidgets),
+    /// The full subagent snapshot list for the owner harness; empty clears its deck entries.
+    Agents(Vec<HarnessAgent>),
     Clear,
 }
 
@@ -206,6 +320,18 @@ impl HarnessUiEvent {
                     };
                 }
                 Some(Self::Widgets(widgets))
+            }
+            "agents" => {
+                let encoded = field_str(fields.next()?)?;
+                let raw = STANDARD.decode(encoded.trim().as_bytes()).ok()?;
+                let mut agents: Vec<HarnessAgent> = serde_json::from_slice(&raw).ok()?;
+                agents.retain(|a| is_valid_agent_uuid(&a.id));
+                for agent in &mut agents {
+                    if !agent.cost.is_finite() || agent.cost < 0.0 {
+                        agent.cost = 0.0;
+                    }
+                }
+                Some(Self::Agents(agents))
             }
             "status" => {
                 let model = field_str(fields.next()?)?;
@@ -509,5 +635,103 @@ mod tests {
         // Secret input never exposes its selected text.
         let secret = HarnessComposer { secret: true, ..c };
         assert_eq!(secret.selected_text(), None);
+    }
+
+    fn agents_payload(json: &str) -> Vec<u8> {
+        format!("agents\x1f{}", STANDARD.encode(json)).into_bytes()
+    }
+
+    #[test]
+    fn parses_agents_snapshots_and_filters_invalid_uuids() {
+        let json = r#"[
+            {"id": "11111111-2222-3333-4444-555555555555", "name": "auth", "task": "Add JWT rotation", "state": "running", "cost": 0.042},
+            {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "name": "db", "task": "Run migration", "state": "needs-you", "cost": 0.125},
+            {"id": "01234567-89ab-cdef-0123-456789ABCDEF", "name": "tests", "task": "Unit tests", "state": "done", "cost": 0.01},
+            {"id": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb", "name": "lint", "task": "Clippy pass", "state": "failed", "cost": -1.5},
+            {"id": "99999999-8888-7777-6666-555555555555", "name": "docs", "task": "Update readme", "state": "stopped"},
+            {"id": "not-a-uuid; rm -rf /", "name": "evil", "task": "Inject", "state": "running", "cost": 0.0}
+        ]"#;
+        let Some(HarnessUiEvent::Agents(agents)) = HarnessUiEvent::parse(&agents_payload(json))
+        else {
+            panic!("agents did not parse");
+        };
+        assert_eq!(agents.len(), 5, "non-UUID entry is dropped");
+        assert_eq!(agents[0].name, "auth");
+        assert_eq!(agents[0].task, "Add JWT rotation");
+        assert_eq!(agents[0].state, HarnessAgentState::Running);
+        assert_eq!(agents[0].cost, 0.042);
+        assert_eq!(agents[1].state, HarnessAgentState::NeedsYou);
+        assert_eq!(agents[2].state, HarnessAgentState::Done);
+        assert_eq!(agents[3].state, HarnessAgentState::Failed);
+        assert_eq!(agents[3].cost, 0.0, "negative cost is clamped to 0.0");
+        assert_eq!(agents[4].state, HarnessAgentState::Stopped);
+        assert_eq!(agents[4].cost, 0.0);
+
+        assert_eq!(
+            HarnessUiEvent::parse(&agents_payload("[]")),
+            Some(HarnessUiEvent::Agents(vec![]))
+        );
+    }
+
+    #[test]
+    fn malformed_agents_payloads_are_ignored() {
+        assert_eq!(HarnessUiEvent::parse(b"agents"), None);
+        assert_eq!(HarnessUiEvent::parse(b"agents\x1f!!!bad-base64"), None);
+        assert_eq!(HarnessUiEvent::parse(&agents_payload("{not-array}")), None);
+        assert_eq!(
+            HarnessUiEvent::parse(&agents_payload(
+                r#"[{"id": "11111111-2222-3333-4444-555555555555", "state": "unknown"}]"#
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn validates_uuids_and_encodes_agent_action_pastes() {
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        assert!(is_valid_agent_uuid(uuid));
+        assert!(is_valid_agent_uuid("ABCDEF01-2345-6789-abcd-ef0123456789"));
+        assert!(!is_valid_agent_uuid(""));
+        assert!(!is_valid_agent_uuid("11111111-2222-3333-4444-55555555555"));
+        assert!(!is_valid_agent_uuid(
+            "11111111-2222-3333-4444-5555555555555"
+        ));
+        assert!(!is_valid_agent_uuid("11111111_2222_3333_4444_555555555555"));
+        assert!(!is_valid_agent_uuid("11111111-2222-3333-4444-55555555555g"));
+        assert!(!is_valid_agent_uuid(
+            "11111111-2222-3333-4444-555555555555\n"
+        ));
+
+        assert_eq!(
+            encode_agent_action_paste(HarnessAgentAction::Stop, uuid),
+            Some(
+                format!(
+                    "\x1b[200~__xctx_agent__:{{\"action\":\"stop\",\"id\":\"{uuid}\"}}\x1b[201~"
+                )
+                .into_bytes()
+            )
+        );
+        assert_eq!(
+            encode_agent_action_paste(HarnessAgentAction::Merge, uuid),
+            Some(
+                format!(
+                    "\x1b[200~__xctx_agent__:{{\"action\":\"merge\",\"id\":\"{uuid}\"}}\x1b[201~"
+                )
+                .into_bytes()
+            )
+        );
+        assert_eq!(
+            encode_agent_action_paste(HarnessAgentAction::Discard, uuid),
+            Some(
+                format!(
+                    "\x1b[200~__xctx_agent__:{{\"action\":\"discard\",\"id\":\"{uuid}\"}}\x1b[201~"
+                )
+                .into_bytes()
+            )
+        );
+        assert_eq!(
+            encode_agent_action_paste(HarnessAgentAction::Stop, "bad-id"),
+            None
+        );
     }
 }

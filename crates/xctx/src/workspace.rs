@@ -31,11 +31,12 @@ use xctx_ui::{
 
 use crate::browser::BrowserPane;
 use crate::keymap::{
-    ActivateTab, ClosePane, CloseTab, CloseWindow, FocusAddress, FocusDown, FocusLeft, FocusNext,
-    FocusPrev, FocusRight, FocusUp, ImportBrowserData, InstallTools, NewBrowserSplit,
-    NewBrowserTab, NewHypomnemaTab, NewTab, NextTab, PrevTab, Quit, ReloadPage, ResizeDown,
-    ResizeLeft, ResizeRight, ResizeUp, SplitDown, SplitRight, TogglePalette, ToggleTranslucency,
-    ToggleZoom, WORKSPACE_CONTEXT, key_chord,
+    ActivateTab, CloseDeckPeek, ClosePane, CloseTab, CloseWindow, DeckCycleNext, DeckCyclePrev,
+    FocusAddress, FocusDown, FocusLeft, FocusNext, FocusPrev, FocusRight, FocusUp,
+    ImportBrowserData, InstallTools, NewBrowserSplit, NewBrowserTab, NewHypomnemaTab, NewTab,
+    NextTab, PeekDeckCard, PinDeckCard, PrevTab, Quit, ReloadPage, ResizeDown, ResizeLeft,
+    ResizeRight, ResizeUp, SplitDown, SplitRight, ToggleDonePile, TogglePalette,
+    ToggleTranslucency, ToggleZoom, WORKSPACE_CONTEXT, key_chord,
 };
 use crate::tabs::{self, BarTarget, TabId};
 use crate::theme::{terminal_theme, theme_for};
@@ -44,6 +45,11 @@ use crate::ui_prefs::{UiPrefs, prefs_path};
 /// The title bar: live tabs, the breadcrumb, the buttons and the tab hover card.
 #[path = "title_bar.rs"]
 mod title_bar;
+
+/// The per-tab subagent Deck: state spines, hover fan, live attached peek sheet, drag-to-pin,
+/// `needs-you` attention pop, and keyboard navigation.
+#[path = "deck_ui.rs"]
+mod deck_ui;
 
 /// What a new pane runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +197,10 @@ pub(crate) struct Pane {
     cwd_checked: Option<std::time::Instant>,
     /// Whether it is its tab's preview pane, which file links clicked under the harness show in.
     pub(crate) preview: bool,
+    /// Validated UUID of the subagent attached in this pane when pinned from a tab's Deck.
+    pub(crate) pinned_agent_id: Option<String>,
+    /// Display name of the pinned subagent, for the pane header and tab title.
+    pub(crate) pinned_agent_name: Option<String>,
     /// What its tab's status dot and icon show: what it did in the background and what program runs in it.
     pub(crate) live: title_bar::PaneLive,
     _subscriptions: Vec<Subscription>,
@@ -206,6 +216,8 @@ impl Pane {
             harness: false,
             cwd_checked: None,
             preview: false,
+            pinned_agent_id: None,
+            pinned_agent_name: None,
             live: Default::default(),
             _subscriptions: Vec::new(),
         }
@@ -323,6 +335,9 @@ fn pane_title(pane: &Pane) -> String {
     if let PaneBody::Browser(browser) = &pane.body {
         return browser.title();
     }
+    if let Some(name) = &pane.pinned_agent_name {
+        return format!("agent · {name}");
+    }
     tabs::program_title(
         pane.title.as_deref(),
         pane.live.program(),
@@ -374,6 +389,8 @@ pub(crate) struct Workspace {
     palette_open: bool,
     /// The title bar's own state: its scroll, the hover card, closing tabs and the git status it shows.
     title_bar: title_bar::TitleBarState,
+    /// The per-tab subagent Deck UI state: fan, live attached peek sheet, needs-you pop and keyboard cycling.
+    deck: deck_ui::DeckUiState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -460,6 +477,7 @@ impl Workspace {
             palette,
             palette_open: false,
             title_bar: Default::default(),
+            deck: Default::default(),
             _subscriptions: subscriptions,
         };
         // Put the bundled agent skills (Hypomnema) into the coding agents installed on this Mac.
@@ -662,6 +680,20 @@ impl Workspace {
                 return None;
             }
         };
+        Some(self.wrap_terminal_pane(pane, view, cwd, None, window, cx))
+    }
+
+    /// Wraps a live [`TerminalView`] into a [`Pane`] with all workspace subscriptions and
+    /// observers (reused by both fresh terminal spawns and pinned Deck agents).
+    fn wrap_terminal_pane(
+        &mut self,
+        pane: PaneId,
+        view: Entity<TerminalView>,
+        cwd: Option<PathBuf>,
+        pinned_agent: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
         let subscription = cx.subscribe_in(
             &view,
             window,
@@ -699,18 +731,24 @@ impl Workspace {
                 cx.notify();
             }
         });
-        // Each change to the terminal is a look at what it did, for its tab's status dot.
+        // Each change to the terminal is a look at what it did, for its tab's status dot and Deck.
         let activity = cx.observe(&view, move |this, _, cx| this.observe_activity(pane, cx));
-        Some(Pane {
+        let (pinned_agent_id, pinned_agent_name) = match pinned_agent {
+            Some((id, name)) => (Some(id), Some(name)),
+            None => (None, None),
+        };
+        Pane {
             body: PaneBody::Terminal(view),
             title: None,
             cwd,
             harness: false,
             cwd_checked: None,
             preview: false,
+            pinned_agent_id,
+            pinned_agent_name,
             live: Default::default(),
             _subscriptions: vec![subscription, observer, activity],
-        })
+        }
     }
 
     /// Open a new tab with a shell in `cwd` after the shown one, and show it.
@@ -1029,6 +1067,7 @@ impl Workspace {
         if index < self.active || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
+        self.reconcile_deck(window, cx);
         self.focus_active_pane(window, cx);
         cx.notify();
     }
@@ -1063,6 +1102,7 @@ impl Workspace {
         if tab.tree.close(pane).is_ok() {
             tab.panes.remove(&pane);
         }
+        self.reconcile_deck(window, cx);
         if index == self.active {
             self.focus_active_pane(window, cx);
         }
@@ -1430,6 +1470,9 @@ impl Workspace {
         {
             view.update(cx, |terminal, cx| terminal.set_theme(terminal_theme, cx));
         }
+        if let Some(view) = self.deck.peek_view() {
+            view.update(cx, |terminal, cx| terminal.set_theme(terminal_theme, cx));
+        }
         cx.notify();
     }
 
@@ -1591,6 +1634,26 @@ impl Workspace {
             PaletteCommand::new(FocusNext, "Focus next pane", &[]),
             PaletteCommand::new(FocusPrev, "Focus previous pane", &[]),
             PaletteCommand::new(
+                DeckCycleNext,
+                "Cycle subagent Deck",
+                &["agent", "subagent", "deck", "peek"],
+            ),
+            PaletteCommand::new(
+                ToggleDonePile,
+                "Toggle Deck done pile",
+                &["agent", "subagent", "deck", "merge", "discard"],
+            ),
+            PaletteCommand::new(
+                PinDeckCard,
+                "Pin subagent as split",
+                &["agent", "subagent", "deck", "split"],
+            ),
+            PaletteCommand::new(
+                CloseDeckPeek,
+                "Close subagent peek sheet",
+                &["agent", "subagent", "deck", "dismiss"],
+            ),
+            PaletteCommand::new(
                 ToggleTranslucency,
                 if self.prefs.translucent {
                     "Make window opaque"
@@ -1696,7 +1759,7 @@ impl Workspace {
             on_pane(Self::toggle_zoom_of),
             on_pane(Self::close_pane_in),
         );
-        let (on_resize, on_drop) = (entity.clone(), entity.clone());
+        let (on_resize, on_drop, on_drop_agent) = (entity.clone(), entity.clone(), entity.clone());
         SplitView::new(
             SharedString::from(format!("split-{tab_id}")),
             &tab.tree,
@@ -1716,6 +1779,11 @@ impl Workspace {
         .on_drop_tab(tab_id.0, move |dragged, target, edge, window, cx| {
             let _ = entity.update(cx, |this, cx| {
                 this.merge_tab(TabId(dragged.id), tab_id, target, edge, window, cx)
+            });
+        })
+        .on_drop_agent(move |dragged, target, edge, window, cx| {
+            let _ = on_drop_agent.update(cx, |this, cx| {
+                this.drop_agent_on_pane(dragged, target, edge, window, cx)
             });
         })
         .into_any_element()
@@ -1969,6 +2037,21 @@ impl Render for Workspace {
                 .install_tools(window, cx)))
             .on_action(listen!(cx, ImportBrowserData, |this, window, cx| this
                 .import_browser_data(window, cx)))
+            .on_action(listen!(cx, DeckCycleNext, |this, window, cx| this
+                .deck_cycle(1, window, cx)))
+            .on_action(listen!(cx, DeckCyclePrev, |this, window, cx| this
+                .deck_cycle(-1, window, cx)))
+            .on_action(listen!(cx, ToggleDonePile, |this, window, cx| this
+                .deck_toggle_done_pile(window, cx)))
+            .on_action(cx.listener(|this, action: &PeekDeckCard, window, cx| {
+                this.deck_peek_shortcut(action.0, window, cx)
+            }))
+            .on_action(listen!(cx, PinDeckCard, |this, window, cx| this
+                .pin_active_deck_card(window, cx)))
+            .on_action(listen!(cx, CloseDeckPeek, |this, window, cx| this
+                .close_deck_peek(window, cx)))
+            .on_key_down(cx.listener(Self::deck_on_key_down))
+            .on_modifiers_changed(cx.listener(Self::deck_on_modifiers_changed))
             .relative()
             .flex()
             .flex_col()
@@ -1979,8 +2062,11 @@ impl Render for Workspace {
             .child(self.render_title_bar(window, cx))
             // Edge to edge: the panes take everything under the tab row.
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.render_deck_peek(window, cx))
             .children(self.render_banner(cx))
             .children(self.render_tab_card(window, cx))
+            .children(self.render_deck_fan(window, cx))
+            .children(self.render_needs_you_pop(window, cx))
             .child(self.palette.clone())
             // Last, so it runs after every browser pane placed its page this frame: hide the pages none placed.
             .child(self.browser_frame_end())

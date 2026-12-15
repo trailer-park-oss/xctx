@@ -36,6 +36,27 @@ every shell it starts) and sends them in a private escape sequence, `ESC ] 7770 
 reports it as `TerminalEvent::Completion`. `TerminalView` shows the popup under the cursor; accepting an item types
 one DEL per character of the word, then the item's text, into the shell. No file access happens in the app.
 
+## The Deck (subagents)
+
+A parent `xctx-harness` session reports its live subagents via `ESC ] 7772 ; agents US <standard-base64 UTF-8 JSON> BEL`,
+where the JSON array holds snapshots `{id, name, task, state, cost}` (`state` in `running | done | failed | stopped |
+needs-you`, `cost` in USD). `xctx-term` parses and validates canonical 36-character UUIDs (`is_valid_agent_uuid`),
+dropping malformed entries and clamping non-finite/negative costs.
+
+- **Per-tab Deck (`crates/xctx/src/deck.rs`, `deck_ui.rs`)**: each tab aggregates snapshots from its harness panes into
+  active cards (`needs-you`, `running`) and a Done pile (`done`, `failed`, `stopped`). Stacked state spines sit on the
+  tab itself; hovering fans out the cards with name, status, task, USD cost, and actions.
+- **Peek and pin**: clicking a card (or `⌥1`…`⌥9`, or releasing `⌃` after `⌃\``) opens a live attached terminal sheet
+  running `harness attach <UUID>` via `TerminalConfig::new("harness").args(["attach", id])` (validated UUID only, no
+  shell interpolation). Dragging a card onto `SplitView` (`DraggedAgent`) or clicking Pin promotes the live terminal
+  into a split pane without restarting it; dropping onto the tab strip opens a new tab; dragging a pinned agent pane
+  onto the tab's spines re-stacks it.
+- **Control actions**: Stop (with confirmation), Merge, and Discard send bracketed-paste messages
+  `__xctx_agent__:{"action":"stop"|"merge"|"discard","id":"<UUID>"}` back to the owning parent harness terminal.
+- **Attention and lifecycle**: transitions into `needs-you` surface a non-focus-stealing attention pop (and raise tab
+  attention on background tabs). Closing a tab/pane, exiting an attached terminal, or receiving `OSC 7772;clear`
+  cleans up the corresponding Deck state.
+
 ## Tabs, panes and drag and drop
 
 A tab (`TabId`) is a `PaneTree` (`xctx-layout`) plus what runs in each pane, keyed by `PaneId`. Pane ids are unique

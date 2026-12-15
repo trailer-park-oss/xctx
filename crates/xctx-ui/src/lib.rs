@@ -20,7 +20,7 @@ pub mod window_chrome;
 
 pub use command_palette::{CommandPalette, PALETTE_CONTEXT, PaletteEvent, bind_palette_keys};
 pub use components::{Button, ButtonSize, ButtonVariant};
-pub use drag::{DragPreview, DraggedPane, DraggedTab, DropEdge};
+pub use drag::{DragPreview, DraggedAgent, DraggedPane, DraggedTab, DropEdge};
 pub use icon::{Icon, IconName, IconSize};
 pub use kit::{KitAssets, gpui_component, init_kit, sync_kit_theme};
 pub use motion::{MAX_DURATION, MotionSettings, offset_px, opacity_for};

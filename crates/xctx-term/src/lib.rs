@@ -25,8 +25,10 @@ pub use emulator::{
 };
 pub use error::TermError;
 pub use harness::{
-    HarnessCard, HarnessComposer, HarnessPicker, HarnessPickerItem, HarnessStatus, HarnessUiEvent,
-    HarnessWidget, HarnessWidgetItem, HarnessWidgetItemStatus, HarnessWidgetKind, HarnessWidgets,
+    HarnessAgent, HarnessAgentAction, HarnessAgentState, HarnessCard, HarnessComposer,
+    HarnessPicker, HarnessPickerItem, HarnessStatus, HarnessUiEvent, HarnessWidget,
+    HarnessWidgetItem, HarnessWidgetItemStatus, HarnessWidgetKind, HarnessWidgets,
+    encode_agent_action_paste, is_valid_agent_uuid,
 };
 pub use session::TerminalSession;
 pub use size::TermSize;

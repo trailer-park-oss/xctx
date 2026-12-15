@@ -104,7 +104,9 @@ impl Pane {
     pub(super) fn kind(&self) -> ProgramKind {
         match &self.body {
             PaneBody::Browser(_) => ProgramKind::Browser,
-            PaneBody::Terminal(_) if self.harness => ProgramKind::Agent,
+            PaneBody::Terminal(_) if self.harness || self.pinned_agent_id.is_some() => {
+                ProgramKind::Agent
+            }
             PaneBody::Terminal(_) => self.live.program().map_or(ProgramKind::Shell, program_kind),
         }
     }
@@ -405,6 +407,7 @@ impl Workspace {
         {
             cx.notify();
         }
+        self.sync_deck_from_terminals(cx);
     }
 
     /// Pane `pane` rang the bell.
@@ -576,8 +579,12 @@ impl Workspace {
         }
     }
 
+    pub(super) fn tab_offset(&self, index: usize) -> f32 {
+        index as f32 * self.title_bar.pitch.get() - self.title_bar.scroll.get()
+    }
+
     /// Put the card away for good, as a press on a tab does.
-    fn dismiss_tab_card(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_tab_card(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.title_bar;
         state.card_task = None;
         state.card_closed_at = None;
@@ -612,14 +619,27 @@ impl Workspace {
 
     /// The status a tab's icon shows.
     fn status_of(&self, tab: &Tab, cx: &App) -> TabStatus {
-        tab_status(tab.panes.values().map(|pane| {
+        let mut status = tab_status(tab.panes.values().map(|pane| {
             let busy = pane.terminal().is_some_and(|view| {
                 view.read(cx)
                     .harness_status()
                     .is_some_and(|s| !s.busy.is_empty())
             });
             (busy, pane.live.activity.attention())
-        }))
+        }));
+        let deck = self.tab_deck(tab, cx);
+        if deck.running_count() > 0 {
+            status.busy = true;
+        }
+        let is_active = self.active_tab().is_some_and(|active| active.id == tab.id);
+        if !is_active {
+            if deck.failed_count() > 0 {
+                status.attention = status.attention.max(Attention::Error);
+            } else if deck.needs_you_count() > 0 {
+                status.attention = status.attention.max(Attention::NeedsYou);
+            }
+        }
+        status
     }
 
     /// The title bar row. Its empty parts move the window and zoom it on a double click.
@@ -926,12 +946,38 @@ impl Workspace {
                     this.note_bar_drag(hit, ghost, window, cx);
                 },
             ))
+            .on_drag_move::<xctx_ui::DraggedAgent>(cx.listener(
+                |this, event: &DragMoveEvent<xctx_ui::DraggedAgent>, window, cx| {
+                    let Some(dragged) =
+                        event.dragged_item().downcast_ref::<xctx_ui::DraggedAgent>()
+                    else {
+                        return;
+                    };
+                    let ghost = DragGhost {
+                        icon: IconName::Sparkles,
+                        title: dragged.title.clone(),
+                        tab: None,
+                    };
+                    let hit = if event.bounds.contains(&event.event.position) {
+                        this.bar_hit(f32::from(event.event.position.x), None, None)
+                    } else {
+                        Some(None)
+                    };
+                    this.title_bar.card = None;
+                    this.note_bar_drag(hit, ghost, window, cx);
+                },
+            ))
             .on_drop(cx.listener(|this, dragged: &DraggedTab, window, cx| {
                 this.drop_tab_on_bar(TabId(dragged.id), window, cx)
             }))
             .on_drop(cx.listener(|this, dragged: &DraggedPane, window, cx| {
                 this.drop_pane_on_bar(dragged.pane, window, cx)
             }))
+            .on_drop(
+                cx.listener(|this, dragged: &xctx_ui::DraggedAgent, window, cx| {
+                    this.drop_agent_on_bar(dragged, window, cx)
+                }),
+            )
             .child(strip)
             .child(plus)
             .child(window_drag_area("title-drag").min_w(px(bar::GROUP_GAP)))
@@ -1058,6 +1104,7 @@ impl Workspace {
             })
             .child(glyph)
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .children(self.render_deck_spines(tab, theme, cx))
             .children(badge)
             .child(end);
         let tab_bounds = self.tab_bounds.clone();
@@ -1552,7 +1599,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let tab_id = self.title_bar.card?;
-        if cx.has_active_drag() {
+        if cx.has_active_drag() || self.deck.fan_open() {
             return None;
         }
         let index = self.tab_index(tab_id)?;
@@ -1691,6 +1738,10 @@ impl Workspace {
                             .map(|p| chip(kind_icon(program_kind(p)), p.to_owned())),
                     );
                 card = card.child(facts);
+                let deck = self.tab_deck(tab, cx);
+                if !deck.is_empty() {
+                    card = card.child(chip(IconName::Sparkles, deck.summary_label()));
+                }
                 let terminal = view.read(cx);
                 if let Some(harness) = terminal.harness_status() {
                     let steps = terminal

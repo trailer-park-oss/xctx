@@ -68,6 +68,16 @@ actions!(
         /// Copy the cookies of the other browsers on this Mac into the browser pane, so its sites start signed
         /// in (no key; in the command palette).
         ImportBrowserData,
+        /// Fan the active tab's subagent Deck and step to the next card (hold Ctrl, tap `, release to peek).
+        DeckCycleNext,
+        /// Fan the active tab's subagent Deck and step to the previous card.
+        DeckCyclePrev,
+        /// Toggle the Done pile of finished subagents in the active tab's Deck.
+        ToggleDonePile,
+        /// Pin the highlighted or peeked subagent card as a split pane.
+        PinDeckCard,
+        /// Close the open subagent peek sheet and return focus to the active pane.
+        CloseDeckPeek,
     ]
 );
 
@@ -76,9 +86,19 @@ actions!(
 #[action(namespace = xctx, no_json)]
 pub struct ActivateTab(pub usize);
 
+/// Peek subagent card `0` (zero-based) in the active tab's Deck; bound to Alt+1 to Alt+9.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = xctx, no_json)]
+pub struct PeekDeckCard(pub usize);
+
 /// The keys that show tabs 1 to 9.
 const TAB_KEYS: [&str; 9] = [
     "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+];
+
+/// The keys that peek Deck cards 1 to 9.
+const DECK_CARD_KEYS: [&str; 9] = [
+    "alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9",
 ];
 
 /// Register every key binding.
@@ -111,9 +131,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-ctrl-down", ResizeDown, ws),
         KeyBinding::new("cmd-shift-z", ToggleZoom, ws),
         KeyBinding::new("cmd-k", TogglePalette, ws),
+        KeyBinding::new("ctrl-`", DeckCycleNext, ws),
+        KeyBinding::new("ctrl-shift-`", DeckCyclePrev, ws),
+        KeyBinding::new("alt-0", ToggleDonePile, ws),
     ];
     for (index, key) in TAB_KEYS.into_iter().enumerate() {
         bindings.push(KeyBinding::new(key, ActivateTab(index), ws));
+    }
+    for (index, key) in DECK_CARD_KEYS.into_iter().enumerate() {
+        bindings.push(KeyBinding::new(key, PeekDeckCard(index), ws));
     }
     cx.bind_keys(bindings);
     xctx_ui::command_palette::bind_palette_keys(cx);

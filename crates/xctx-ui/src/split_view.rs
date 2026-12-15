@@ -17,7 +17,7 @@ use gpui::{
 use xctx_layout::{DividerRect, PaneId, PaneKind, PaneRect, PaneTree, Rect, SplitAxis, SplitId};
 
 use crate::components::{Button, ButtonSize, ButtonVariant};
-use crate::drag::{DragPreview, DraggedPane, DraggedTab, DropEdge};
+use crate::drag::{DragPreview, DraggedAgent, DraggedPane, DraggedTab, DropEdge};
 use crate::icon::{Icon, IconName, IconSize};
 use crate::motion::{
     MICRO, MotionSettings, SPRING_BOUNCY, SPRING_SMOOTH, SPRING_SNAPPY, SpringConfig, SpringState,
@@ -237,6 +237,7 @@ type PaneHandler = Rc<dyn Fn(PaneId, &mut Window, &mut App)>;
 type ResizeHandler = Rc<dyn Fn(SplitId, f32, &mut Window, &mut App)>;
 type DropPaneHandler = Rc<dyn Fn(PaneId, PaneId, DropEdge, &mut Window, &mut App)>;
 type DropTabHandler = Rc<dyn Fn(&DraggedTab, PaneId, DropEdge, &mut Window, &mut App)>;
+type DropAgentHandler = Rc<dyn Fn(&DraggedAgent, PaneId, DropEdge, &mut Window, &mut App)>;
 
 /// Which drops a [`SplitView`] takes and at which edge they land. It is the one owner of those rules: prepaint asks
 /// it for the drop target, the previewed layout and the panes that show they can take the drag, and the release
@@ -248,6 +249,7 @@ struct DropRules {
     own_tab: Option<u64>,
     on_drop_pane: Option<DropPaneHandler>,
     on_drop_tab: Option<DropTabHandler>,
+    on_drop_agent: Option<DropAgentHandler>,
 }
 
 impl DropRules {
@@ -261,11 +263,17 @@ impl DropRules {
         self.on_drop_tab.is_some()
     }
 
+    /// Whether panes take a dropped [`DraggedAgent`].
+    fn takes_agents(&self) -> bool {
+        self.on_drop_agent.is_some()
+    }
+
     /// Whether a drop of `dragged` on pane `target` would be taken: never a pane on itself or the view's own tab.
     fn accepts(&self, dragged: &Dragged, target: PaneId) -> bool {
         match dragged {
             Dragged::Pane(pane) => self.takes_panes() && pane.pane != target,
             Dragged::Tab(tab) => self.takes_tabs() && Some(tab.id) != self.own_tab,
+            Dragged::Agent(_) => self.takes_agents(),
         }
     }
 
@@ -304,6 +312,10 @@ impl DropRules {
             },
             Dragged::Tab(tab) => match &self.on_drop_tab {
                 Some(handler) => handler(tab, target, edge, window, cx),
+                None => return false,
+            },
+            Dragged::Agent(agent) => match &self.on_drop_agent {
+                Some(handler) => handler(agent, target, edge, window, cx),
                 None => return false,
             },
         }
@@ -377,6 +389,7 @@ impl SplitView {
                 own_tab: None,
                 on_drop_pane: None,
                 on_drop_tab: None,
+                on_drop_agent: None,
             },
         }
         .size_full()
@@ -438,6 +451,17 @@ impl SplitView {
     ) -> Self {
         self.drops.own_tab = Some(own_tab);
         self.drops.on_drop_tab = Some(Rc::new(handler));
+        self
+    }
+
+    /// Let panes take a [`DraggedAgent`] dragged from a tab's Deck, calling `handler` with it,
+    /// the pane it was dropped on and the [`DropEdge`] under the pointer (a middle drop counts as
+    /// the right side so the agent pins into a split beside the target pane).
+    pub fn on_drop_agent(
+        mut self,
+        handler: impl Fn(&DraggedAgent, PaneId, DropEdge, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.drops.on_drop_agent = Some(Rc::new(handler));
         self
     }
 
@@ -701,6 +725,14 @@ impl SplitView {
                 }
             });
         }
+        if self.drops.takes_agents() {
+            let state = state.clone();
+            frame = frame.on_drag_move::<DraggedAgent>(move |event, window, cx| {
+                if let Some(agent) = event.dragged_item().downcast_ref::<DraggedAgent>() {
+                    state.note_drag(|| Dragged::Agent(agent.clone()), window, cx);
+                }
+            });
+        }
         frame
     }
 }
@@ -711,6 +743,11 @@ fn drop_preview(rect: Rect, edge: DropEdge, dragged: &Dragged, theme: &Theme) ->
     let (icon, title, detail) = match dragged {
         Dragged::Pane(pane) => (pane.icon, pane.title.clone(), pane.detail.clone()),
         Dragged::Tab(tab) => (tab.icon, tab.title.clone(), tab.detail.clone()),
+        Dragged::Agent(agent) => (
+            IconName::Sparkles,
+            agent.title.clone(),
+            agent.detail.clone(),
+        ),
     };
     let roomy = rect.width >= CARD_TEXT_MIN_WIDTH && rect.height >= CARD_TEXT_MIN_HEIGHT;
     let tile = div()
@@ -797,14 +834,15 @@ fn to_bounds(rect: Rect) -> Bounds<Pixels> {
 enum Dragged {
     Pane(DraggedPane),
     Tab(DraggedTab),
+    Agent(DraggedAgent),
 }
 
 impl Dragged {
-    /// The pane being dragged (of this view's tree or another's), or `None` for a tab.
+    /// The pane being dragged (of this view's tree or another's), or `None` for a tab or agent.
     fn pane(&self) -> Option<PaneId> {
         match self {
             Self::Pane(pane) => Some(pane.pane),
-            Self::Tab(_) => None,
+            Self::Tab(_) | Self::Agent(_) => None,
         }
     }
 }
@@ -1274,7 +1312,7 @@ impl Element for SplitView {
     ) {
         let theme = prepaint.theme;
 
-        if self.drops.takes_panes() || self.drops.takes_tabs() {
+        if self.drops.takes_panes() || self.drops.takes_tabs() || self.drops.takes_agents() {
             // Registered before the panes' content and run in the capture phase, so a drop is taken before
             // anything inside a pane (a terminal ending a selection) can stop the release from propagating.
             let targets: Vec<(PaneId, Rect, Hitbox)> = prepaint
@@ -1618,7 +1656,33 @@ mod tests {
             own_tab,
             on_drop_pane,
             on_drop_tab,
+            on_drop_agent: None,
         }
+    }
+
+    #[test]
+    fn drop_rules_accept_dragged_agent_and_split_center_to_right() {
+        let tree = two_side_by_side();
+        let agent = Dragged::Agent(DraggedAgent {
+            tab_id: 1,
+            agent_id: "11111111-2222-3333-4444-555555555555".into(),
+            title: "auth".into(),
+            detail: "Running · $0.01".into(),
+        });
+        let without = rules(&tree, true, Some(1));
+        assert!(!without.accepts(&agent, PaneId(1)));
+
+        let mut with_agent = rules(&tree, true, Some(1));
+        with_agent.on_drop_agent = Some(Rc::new(|_, _, _, _, _| {}));
+        assert!(with_agent.accepts(&agent, PaneId(1)));
+        assert_eq!(
+            with_agent.resolve(&agent, PaneId(1), PANE, 50.0, 50.0),
+            Some(DropEdge::Right)
+        );
+        assert_eq!(
+            with_agent.resolve(&agent, PaneId(1), PANE, 50.0, 95.0),
+            Some(DropEdge::Bottom)
+        );
     }
 
     const PANE: Rect = Rect {
