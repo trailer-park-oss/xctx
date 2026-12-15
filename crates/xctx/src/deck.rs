@@ -38,13 +38,45 @@ impl DeckCard {
         }
     }
 
-    /// Task description, with a readable fallback when empty.
-    pub(crate) fn task_summary(&self) -> &str {
-        let trimmed = self.agent.task.trim();
-        if trimmed.is_empty() {
-            "No task description"
+    /// Primary single-line title for cards and headers. Prefers the readable task when `name` is
+    /// empty or is simply a slugified form/prefix of `task` so slug and task never repeat.
+    pub(crate) fn headline(&self) -> String {
+        let name = single_line(&self.agent.name);
+        let task = single_line(&self.agent.task);
+        if name.is_empty() {
+            if !task.is_empty() {
+                task
+            } else {
+                self.agent.id.chars().take(8).collect()
+            }
+        } else if !task.is_empty() && slug_duplicates_task(&name, &task) {
+            task
         } else {
-            trimmed
+            name
+        }
+    }
+
+    /// Secondary task or `needs-you` prompt line, omitted when empty or redundant with `headline`.
+    pub(crate) fn detail(&self) -> Option<String> {
+        let name = single_line(&self.agent.name);
+        let task = single_line(&self.agent.task);
+        if task.is_empty() || name.is_empty() || slug_duplicates_task(&name, &task) {
+            None
+        } else {
+            Some(task)
+        }
+    }
+
+    pub(crate) fn is_coding(&self) -> bool {
+        self.agent.coding
+    }
+
+    /// Human-readable agent kind cue (`Coding` vs `Research`).
+    pub(crate) fn kind_label(&self) -> &'static str {
+        if self.agent.coding {
+            "Coding"
+        } else {
+            "Research"
         }
     }
 
@@ -60,15 +92,17 @@ impl DeckCard {
         self.agent.state.is_active()
     }
 
-    /// Accessible one-line summary combining name, status, task, and USD cost.
+    /// Accessible one-line summary combining title, status, type, distinct task, and USD cost.
     pub(crate) fn accessible_summary(&self) -> String {
-        format!(
-            "{} — {} · {} · {}",
-            self.display_name(),
-            self.agent.state.label(),
-            self.task_summary(),
-            format_usd(self.agent.cost),
-        )
+        let mut parts = vec![
+            self.agent.state.label().to_owned(),
+            self.kind_label().to_owned(),
+        ];
+        if let Some(detail) = self.detail() {
+            parts.push(detail);
+        }
+        parts.push(format_usd(self.agent.cost));
+        format!("{} — {}", self.headline(), parts.join(" · "))
     }
 }
 
@@ -78,7 +112,7 @@ pub(crate) enum DeckPile {
     /// Live agents (`running`, `needs-you`).
     #[default]
     Active,
-    /// Finished agents (`done`, `failed`, `stopped`) awaiting merge or discard.
+    /// Finished agents (`done`, `failed`, `stopped`) awaiting parent handoff.
     Done,
 }
 
@@ -267,6 +301,56 @@ pub(crate) fn cycle_index(len: usize, current: Option<usize>, delta: isize) -> O
     Some(next)
 }
 
+/// Collapses internal whitespace (including newlines) into single spaces for one-line labels.
+fn single_line(s: &str) -> String {
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Extracts lowercase alphanumeric words separated by single spaces for slug/task comparison.
+fn normalized_words(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_word = false;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            if !in_word && !out.is_empty() {
+                out.push(' ');
+            }
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            in_word = true;
+        } else {
+            in_word = false;
+        }
+    }
+    out
+}
+
+/// Returns whether `name` is redundant with `task` (either equal once normalized, or a multi-word
+/// slugified prefix of `task`).
+fn slug_duplicates_task(name: &str, task: &str) -> bool {
+    let name_norm = normalized_words(name);
+    let task_norm = normalized_words(task);
+    if name_norm.is_empty() || task_norm.is_empty() {
+        return false;
+    }
+    if task_norm == name_norm {
+        return true;
+    }
+    let is_multi_word_slug =
+        name.contains('-') || name.contains('_') || name_norm.contains(' ');
+    is_multi_word_slug
+        && task_norm.starts_with(&name_norm)
+        && task_norm.as_bytes().get(name_norm.len()) == Some(&b' ')
+}
+
 /// Formats a USD cost cleanly for Deck cards, headers, and tooltips.
 pub(crate) fn format_usd(cost: f64) -> String {
     if !cost.is_finite() || cost <= 0.0 {
@@ -325,6 +409,7 @@ mod tests {
             task: task.into(),
             state,
             cost,
+            coding: false,
         }
     }
 
@@ -457,5 +542,67 @@ mod tests {
 
         assert!(attach_agent_config("bad; rm -rf /", None).is_none());
         assert!(attach_agent_config("", None).is_none());
+    }
+
+    #[test]
+    fn deduplicates_slug_and_task_while_preserving_distinct_details() {
+        let make = |name: &str, task: &str, coding: bool| DeckCard {
+            owner_pane: PaneId(1),
+            agent: HarnessAgent {
+                id: UUID_A.into(),
+                name: name.into(),
+                task: task.into(),
+                state: HarnessAgentState::Running,
+                cost: 0.04,
+                coding,
+            },
+            pinned_pane: None,
+        };
+
+        // Exact slug match uses the readable task once and omits duplicate detail.
+        let exact = make("fix-jwt-refresh", "Fix JWT refresh.", true);
+        assert_eq!(exact.headline(), "Fix JWT refresh.");
+        assert_eq!(exact.detail(), None);
+        assert_eq!(exact.kind_label(), "Coding");
+        assert_eq!(
+            exact.accessible_summary(),
+            "Fix JWT refresh. — Running · Coding · $0.04"
+        );
+
+        // Truncated multi-word slug prefix of task collapses into the full task.
+        let prefix = make(
+            "add-input-validation-to",
+            "Add input validation\nto the parser",
+            true,
+        );
+        assert_eq!(prefix.headline(), "Add input validation to the parser");
+        assert_eq!(prefix.detail(), None);
+
+        // Distinct short name + task keeps both.
+        let distinct = make("auth", "Add JWT refresh rotation", false);
+        assert_eq!(distinct.headline(), "auth");
+        assert_eq!(distinct.detail().as_deref(), Some("Add JWT refresh rotation"));
+        assert_eq!(distinct.kind_label(), "Research");
+
+        // Slug + unrelated needs-you question keeps both so the question is visible.
+        let question = make("add-input-validation-to", "Which schema should I use?", true);
+        assert_eq!(question.headline(), "add-input-validation-to");
+        assert_eq!(
+            question.detail().as_deref(),
+            Some("Which schema should I use?")
+        );
+
+        // Empty task never produces placeholder noise; empty name falls back to task or UUID prefix.
+        let no_task = make("tests", "   ", false);
+        assert_eq!(no_task.headline(), "tests");
+        assert_eq!(no_task.detail(), None);
+
+        let no_name = make("", "Audit parser edge cases", false);
+        assert_eq!(no_name.headline(), "Audit parser edge cases");
+        assert_eq!(no_name.detail(), None);
+
+        let neither = make("", "", false);
+        assert_eq!(neither.headline(), "11111111");
+        assert_eq!(neither.detail(), None);
     }
 }

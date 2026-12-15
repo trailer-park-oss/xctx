@@ -21,11 +21,11 @@ use crate::tab_status::bar;
 /// How long the fan lingers after the pointer leaves both spines and fan, preventing flicker.
 const FAN_LINGER: Duration = Duration::from_millis(180);
 /// Width of the fanned Deck popover.
-const FAN_WIDTH: f32 = 348.0;
+const FAN_WIDTH: f32 = 356.0;
 /// Maximum height of the scrollable card list inside the fan.
 const FAN_LIST_MAX_HEIGHT: f32 = 360.0;
 /// Width of the `needs-you` pop-out attention card.
-const POP_WIDTH: f32 = 316.0;
+const POP_WIDTH: f32 = 324.0;
 /// Share of the workspace body height taken by the live terminal peek sheet.
 const PEEK_HEIGHT_SHARE: f32 = 0.46;
 
@@ -95,6 +95,62 @@ fn state_color(state: HarnessAgentState, theme: &Theme) -> Hsla {
         HarnessAgentState::Failed => theme.danger,
         HarnessAgentState::Stopped => theme.text_subtle,
     }
+}
+
+/// Compact status pill for cards, attention pops, and the peek header.
+fn render_status_badge(state: HarnessAgentState, theme: &Theme) -> AnyElement {
+    let color = state_color(state, theme);
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(Theme::RADIUS_SM)
+        .bg(color.alpha(0.15))
+        .border_1()
+        .border_color(color.alpha(0.28))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(state.label())
+        .into_any_element()
+}
+
+/// Compact agent kind pill (`Coding` vs `Research`), collapsing to icon-only on narrow widths.
+fn render_type_badge(coding: bool, icon_only: bool, theme: &Theme) -> AnyElement {
+    let (icon, label, fg, bg, border) = if coding {
+        (
+            IconName::Code,
+            "Coding",
+            theme.accent,
+            theme.accent.alpha(0.10),
+            theme.accent.alpha(0.24),
+        )
+    } else {
+        (
+            IconName::Search,
+            "Research",
+            theme.text_muted,
+            theme.surface.alpha(0.80),
+            theme.border_subtle,
+        )
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(3.0))
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(Theme::RADIUS_SM)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(Icon::new(icon).size(IconSize::Xs).color(fg))
+        .when(!icon_only, |el| el.child(label))
+        .into_any_element()
 }
 
 fn card_shadow() -> Vec<BoxShadow> {
@@ -417,14 +473,13 @@ impl Workspace {
         }
     }
 
-    /// Sends a `__xctx_agent__:` bracketed-paste control action (`stop`, `merge`, `discard`)
+    /// Sends a `__xctx_agent__:` bracketed-paste control action (`stop`)
     /// to the owner harness pane of `(tab_id, agent_id)`.
     pub(super) fn send_deck_agent_action(
         &mut self,
         tab_id: TabId,
         agent_id: &str,
         action: HarnessAgentAction,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !is_valid_agent_uuid(agent_id) {
@@ -450,17 +505,6 @@ impl Workspace {
             return;
         }
         self.deck.confirm_stop = None;
-        if matches!(
-            action,
-            HarnessAgentAction::Discard | HarnessAgentAction::Merge
-        ) && self
-            .deck
-            .peek
-            .as_ref()
-            .is_some_and(|p| p.tab_id == tab_id && p.agent_id == agent_id)
-        {
-            self.close_deck_peek(window, cx);
-        }
         cx.notify();
     }
 
@@ -470,12 +514,11 @@ impl Workspace {
         &mut self,
         tab_id: TabId,
         agent_id: &str,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = (tab_id, agent_id.to_owned());
         if self.deck.confirm_stop.as_ref() == Some(&key) {
-            self.send_deck_agent_action(tab_id, agent_id, HarnessAgentAction::Stop, window, cx);
+            self.send_deck_agent_action(tab_id, agent_id, HarnessAgentAction::Stop, cx);
         } else {
             self.deck.confirm_stop = Some(key);
             cx.notify();
@@ -835,7 +878,7 @@ impl Workspace {
                     if let Some(card) = selected_card
                         && card.is_active()
                     {
-                        self.request_or_confirm_stop(cycle.tab_id, &card.agent.id, window, cx);
+                        self.request_or_confirm_stop(cycle.tab_id, &card.agent.id, cx);
                     }
                     cx.stop_propagation();
                     return;
@@ -968,16 +1011,19 @@ impl Workspace {
         }
         let tab_id = tab.id;
         let spines = deck.spine_order();
+        let max_spines = 4;
         let shown_spines: Vec<&DeckCard> = spines
             .iter()
             .rev()
-            .take(5)
+            .take(max_spines)
             .copied()
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
+        let overflow = spines.len().saturating_sub(shown_spines.len());
         let done_count = deck.done_cards().len();
+        let failed_count = deck.failed_count();
         let has_active = !deck.active_cards().is_empty();
         let summary = deck.summary_label();
         let fan_open = self.deck.fan == Some(tab_id);
@@ -988,35 +1034,62 @@ impl Workspace {
             .flex_none()
             .items_center()
             .gap(px(2.0))
-            .px(px(4.0))
+            .px(px(5.0))
             .h(px(20.0))
             .rounded(Theme::RADIUS_SM)
-            .when(fan_open, |el| el.bg(theme.hover));
+            .border_1()
+            .border_color(if fan_open {
+                theme.border
+            } else {
+                theme.border_subtle.alpha(0.75)
+            })
+            .bg(if fan_open {
+                theme.hover
+            } else {
+                theme.raised.alpha(0.65)
+            })
+            .hover(|s| s.bg(theme.hover).border_color(theme.border));
 
+        let spine_len = shown_spines.len();
         for (idx, card) in shown_spines.iter().enumerate() {
             let color = state_color(card.state(), theme);
-            let is_front = idx + 1 == shown_spines.len();
-            let height = if is_front { 14.0 } else { 11.0 };
-            let width = if is_front { 5.0 } else { 4.0 };
+            let from_front = spine_len.saturating_sub(1 + idx);
+            let height = match from_front {
+                0 => 14.0,
+                1 => 12.0,
+                _ => 10.0,
+            };
+            let width = if from_front == 0 { 4.5 } else { 3.5 };
             stack = stack.child(
                 div()
                     .w(px(width))
                     .h(px(height))
-                    .rounded(px(2.0))
+                    .rounded(px(1.5))
                     .bg(color)
                     .border_1()
-                    .border_color(spine_border.alpha(0.6))
+                    .border_color(spine_border.alpha(0.55))
                     .when(card.state() == HarnessAgentState::NeedsYou, |el| {
                         el.shadow(vec![Theme::glow(theme.warning.alpha(0.55), 1.0)])
                     }),
             );
         }
 
+        if overflow > 0 {
+            stack = stack.child(
+                div()
+                    .ml(px(1.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_subtle)
+                    .child(format!("+{overflow}")),
+            );
+        }
+
         if has_active && done_count > 0 {
-            let badge_color = if deck.failed_count() > 0 {
-                theme.danger
+            let (glyph, badge_color) = if failed_count > 0 {
+                (format!("×{failed_count}"), theme.danger)
             } else {
-                theme.success
+                (format!("✓{done_count}"), theme.success)
             };
             stack = stack.child(
                 div()
@@ -1024,7 +1097,7 @@ impl Workspace {
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(badge_color)
-                    .child(format!("✓{done_count}")),
+                    .child(glyph),
             );
         }
 
@@ -1076,12 +1149,19 @@ impl Workspace {
         }
 
         let theme = Theme::of(cx);
-        let width = f32::from(window.viewport_size().width);
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
+        let fan_width = (width - 16.0).clamp(240.0, FAN_WIDTH);
+        let max_list_h =
+            (height - Theme::TITLE_BAR_HEIGHT.as_f32() - 156.0).clamp(112.0, FAN_LIST_MAX_HEIGHT);
         let tab_left = bar::INSET + self.tab_offset(tab_index);
-        let left = tab_left.clamp(8.0, (width - FAN_WIDTH - 8.0).max(8.0));
+        let left = tab_left.clamp(8.0, (width - fan_width - 8.0).max(8.0));
 
         let active_cards = deck.active_cards();
         let done_cards = deck.done_cards();
+        let needs_you_count = deck.needs_you_count();
+        let total_cost = deck.total_cost();
         let effective_pile = match self.deck.fan_pile {
             DeckPile::Active if active_cards.is_empty() && !done_cards.is_empty() => DeckPile::Done,
             DeckPile::Done if done_cards.is_empty() && !active_cards.is_empty() => DeckPile::Active,
@@ -1121,87 +1201,178 @@ impl Workspace {
                             .text_size(Theme::TEXT_SM)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(format!("{} · Deck", tab.title())),
+                            .child(tab.title().to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(Theme::TEXT_XS)
+                            .text_color(theme.text_subtle)
+                            .child("Deck"),
                     ),
             )
             .child(
                 div()
+                    .flex()
                     .flex_none()
-                    .text_size(Theme::TEXT_XS)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.meta)
-                    .child(format_usd(deck.total_cost())),
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(needs_you_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(Theme::RADIUS_SM)
+                                .bg(theme.warning.alpha(0.16))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.warning)
+                                .child(div().size(px(5.0)).rounded_full().bg(theme.warning))
+                                .child(format!("{needs_you_count} needs you")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(Theme::TEXT_XS)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if total_cost > 0.0 {
+                                theme.meta
+                            } else {
+                                theme.text_subtle
+                            })
+                            .child(format_usd(total_cost)),
+                    ),
             );
 
         let pile_tabs = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(Theme::RADIUS_MD)
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.border_subtle)
             .child(
-                Button::new(
-                    "deck-pile-active",
-                    format!("Active ({})", active_cards.len()),
-                )
-                .variant(if effective_pile == DeckPile::Active {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .size(ButtonSize::Compact)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.deck.fan_pile = DeckPile::Active;
-                    this.deck.fan_scroll.set(0.0);
-                    cx.notify();
-                })),
+                div()
+                    .id("deck-pile-active")
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(Theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .text_size(Theme::TEXT_XS)
+                    .font_weight(if effective_pile == DeckPile::Active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if effective_pile == DeckPile::Active {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(effective_pile == DeckPile::Active, |el| {
+                        el.bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                    })
+                    .when(effective_pile != DeckPile::Active, |el| {
+                        el.hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.deck.fan_pile = DeckPile::Active;
+                        this.deck.fan_scroll.set(0.0);
+                        cx.notify();
+                    }))
+                    .child(format!("Active ({})", active_cards.len())),
             )
             .child(
-                Button::new("deck-pile-done", format!("Done ({})", done_cards.len()))
-                    .variant(if effective_pile == DeckPile::Done {
-                        ButtonVariant::Secondary
+                div()
+                    .id("deck-pile-done")
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(Theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .text_size(Theme::TEXT_XS)
+                    .font_weight(if effective_pile == DeckPile::Done {
+                        FontWeight::SEMIBOLD
                     } else {
-                        ButtonVariant::Ghost
+                        FontWeight::MEDIUM
                     })
-                    .size(ButtonSize::Compact)
-                    .tooltip_with_keys("Toggle done pile", Some("⌥0"))
+                    .text_color(if effective_pile == DeckPile::Done {
+                        theme.text
+                    } else {
+                        theme.text_muted
+                    })
+                    .when(effective_pile == DeckPile::Done, |el| {
+                        el.bg(theme.raised)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                    })
+                    .when(effective_pile != DeckPile::Done, |el| {
+                        el.hover(|s| s.bg(theme.hover).text_color(theme.text))
+                    })
+                    .tooltip(|_, cx| Tooltip::with_keys("Toggle done pile", Some("⌥0"), cx))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.deck.fan_pile = DeckPile::Done;
                         this.deck.fan_scroll.set(0.0);
                         cx.notify();
-                    })),
+                    }))
+                    .child(format!("Done ({})", done_cards.len())),
             );
 
         let mut list = div().flex().flex_col().gap(px(6.0));
-        for (i, card) in shown_cards.iter().enumerate() {
-            let shortcut_slot = ordered
-                .iter()
-                .position(|c| c.id() == card.id())
-                .filter(|&pos| pos < 9);
-            let highlighted = cycle_selected_id == Some(card.agent.id.as_str());
-            // Slight fan arc offset so the hand reads like fanned cards.
-            let arc_indent = match i % 3 {
-                1 => px(4.0),
-                2 => px(2.0),
-                _ => px(0.0),
-            };
-            list = list.child(div().pl(arc_indent).child(self.render_deck_card(
-                tab_id,
-                card,
-                shortcut_slot,
-                highlighted,
-                &theme,
-                cx,
-            )));
+        if shown_cards.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(16.0))
+                    .text_center()
+                    .text_size(Theme::TEXT_XS)
+                    .text_color(theme.text_subtle)
+                    .child("No agents in this pile"),
+            );
+        } else {
+            for card in &shown_cards {
+                let shortcut_slot = ordered
+                    .iter()
+                    .position(|c| c.id() == card.id())
+                    .filter(|&pos| pos < 9);
+                let highlighted = cycle_selected_id == Some(card.agent.id.as_str());
+                list = list.child(self.render_deck_card(
+                    tab_id,
+                    card,
+                    shortcut_slot,
+                    highlighted,
+                    &theme,
+                    cx,
+                ));
+            }
         }
 
-        let scroll_offset = self.deck.fan_scroll.get();
+        let max_scroll = ((shown_cards.len() as f32 * 96.0) - max_list_h).max(0.0);
+        let scroll_offset = self.deck.fan_scroll.get().clamp(0.0, max_scroll);
+        if (scroll_offset - self.deck.fan_scroll.get()).abs() > f32::EPSILON {
+            self.deck.fan_scroll.set(scroll_offset);
+        }
         let scrollable_list = div()
             .id("deck-fan-list")
             .relative()
-            .max_h(px(FAN_LIST_MAX_HEIGHT))
+            .max_h(px(max_list_h))
             .overflow_hidden()
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                 let dy = f32::from(event.delta.pixel_delta(px(16.0)).y);
-                let next = (this.deck.fan_scroll.get() - dy).clamp(0.0, 2000.0);
+                let next = (this.deck.fan_scroll.get() - dy).clamp(0.0, max_scroll);
                 this.deck.fan_scroll.set(next);
                 cx.stop_propagation();
                 cx.notify();
@@ -1212,6 +1383,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(6.0))
             .pt(px(6.0))
             .border_t_1()
             .border_color(theme.border_subtle)
@@ -1221,7 +1393,7 @@ impl Workspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(Keycap::new("⌃`"))
                     .child("cycle")
                     .child(Keycap::new("↓"))
@@ -1229,15 +1401,15 @@ impl Workspace {
                     .child(Keycap::new("⌫"))
                     .child("stop"),
             )
-            .child("Drag card to split");
+            .when(fan_width >= 304.0, |el| el.child("Drag to split"));
 
         let panel = div()
             .id("deck-fan-panel")
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(12.0))
-            .w(px(FAN_WIDTH))
+            .p(px(10.0))
+            .w(px(fan_width))
             .rounded(Theme::RADIUS_LG)
             .border_1()
             .border_color(theme.border)
@@ -1286,10 +1458,12 @@ impl Workspace {
     ) -> AnyElement {
         let color = state_color(card.state(), theme);
         let agent_id = card.agent.id.clone();
-        let name = card.display_name();
-        let task = card.task_summary().to_owned();
+        let headline = card.headline();
+        let detail = card.detail();
         let cost = format_usd(card.agent.cost);
+        let has_cost = card.agent.cost > 0.0;
         let status_label = card.state().label();
+        let kind_label = card.kind_label();
         let summary = card.accessible_summary();
         let confirming_stop = self
             .deck
@@ -1297,17 +1471,33 @@ impl Workspace {
             .as_ref()
             .is_some_and(|(t, id)| *t == tab_id && id == &agent_id);
         let pinned = card.pinned_pane.is_some();
+        let needs_you = card.state() == HarnessAgentState::NeedsYou;
 
         let drag_payload = DraggedAgent {
             tab_id: tab_id.0,
             agent_id: agent_id.clone(),
-            title: SharedString::from(name.clone()),
-            detail: SharedString::from(format!("{status_label} · {cost}")),
+            title: SharedString::from(headline.clone()),
+            detail: SharedString::from(format!("{status_label} · {kind_label} · {cost}")),
         };
-        let drag_title = name.clone();
-        let drag_detail = format!("{status_label} · {cost}");
+        let drag_title = headline.clone();
+        let drag_detail = format!("{status_label} · {kind_label} · {cost}");
 
-        let mut top_row = div()
+        let mut meta = div().flex().flex_none().items_center().gap(px(5.0)).child(
+            div()
+                .text_size(Theme::TEXT_XS)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if has_cost {
+                    theme.meta
+                } else {
+                    theme.text_subtle
+                })
+                .child(cost),
+        );
+        if let Some(slot) = shortcut_slot {
+            meta = meta.child(Keycap::new(format!("⌥{}", slot + 1)));
+        }
+
+        let top_row = div()
             .flex()
             .items_center()
             .justify_between()
@@ -1315,72 +1505,69 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
                     .gap(px(6.0))
                     .min_w_0()
-                    .child(div().size(px(8.0)).rounded_full().bg(color))
+                    .child(div().size(px(7.0)).flex_none().rounded_full().bg(color))
                     .child(
                         div()
                             .truncate()
                             .text_size(Theme::TEXT_SM)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(name.clone()),
-                    )
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(Theme::RADIUS_SM)
-                            .bg(color.alpha(0.16))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color)
-                            .child(status_label),
-                    )
-                    .when(pinned, |row| {
-                        row.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(Theme::RADIUS_SM)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_size(px(10.0))
-                                .text_color(theme.text_muted)
-                                .child("Pinned"),
+                            .child(headline),
+                    ),
+            )
+            .child(meta);
+
+        let badges_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .child(render_status_badge(card.state(), theme))
+            .child(render_type_badge(card.is_coding(), false, theme))
+            .when(pinned, |row| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(Theme::RADIUS_SM)
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(
+                            Icon::new(IconName::Columns2)
+                                .size(IconSize::Xs)
+                                .color(theme.text_muted),
                         )
-                    }),
-            );
+                        .child("Pinned"),
+                )
+            });
 
-        let mut meta = div().flex().flex_none().items_center().gap(px(6.0)).child(
-            div()
-                .text_size(Theme::TEXT_XS)
-                .text_color(theme.meta)
-                .child(cost),
-        );
-        if let Some(slot) = shortcut_slot {
-            meta = meta.child(Keycap::new(format!("⌥{}", slot + 1)));
-        }
-        top_row = top_row.child(meta);
-
-        let task_row = div()
-            .truncate()
-            .text_size(Theme::TEXT_XS)
-            .text_color(theme.text_muted)
-            .child(task);
-
-        let mut actions = div().flex().items_center().gap(px(4.0)).pt(px(2.0));
+        let mut primary_actions = div().flex().items_center().gap(px(4.0));
 
         // Peek / Focus button
         let peek_id = agent_id.clone();
-        actions = actions.child(
+        primary_actions = primary_actions.child(
             Button::new(
                 SharedString::from(format!("deck-peek-btn-{agent_id}")),
                 if pinned { "Focus" } else { "Peek" },
             )
             .icon(IconName::Terminal)
-            .variant(ButtonVariant::Ghost)
+            .variant(if needs_you && !pinned {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Secondary
+            })
             .size(ButtonSize::Compact)
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -1391,7 +1578,7 @@ impl Workspace {
         // Pin split button (when not already pinned)
         if !pinned {
             let pin_id = agent_id.clone();
-            actions = actions.child(
+            primary_actions = primary_actions.child(
                 Button::new(
                     SharedString::from(format!("deck-pin-btn-{agent_id}")),
                     "Pin",
@@ -1419,10 +1606,11 @@ impl Workspace {
             );
         }
 
+        let mut trailing_actions = div().flex().items_center().gap(px(4.0));
         if card.is_active() {
             if confirming_stop {
                 let stop_id = agent_id.clone();
-                actions = actions
+                trailing_actions = trailing_actions
                     .child(
                         Button::new(
                             SharedString::from(format!("deck-stop-confirm-{agent_id}")),
@@ -1431,18 +1619,15 @@ impl Workspace {
                         .icon(IconName::Stop)
                         .variant(ButtonVariant::Danger)
                         .size(ButtonSize::Compact)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.send_deck_agent_action(
-                                    tab_id,
-                                    &stop_id,
-                                    HarnessAgentAction::Stop,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.send_deck_agent_action(
+                                tab_id,
+                                &stop_id,
+                                HarnessAgentAction::Stop,
+                                cx,
+                            );
+                        })),
                     )
                     .child(
                         Button::new(
@@ -1459,7 +1644,7 @@ impl Workspace {
                     );
             } else {
                 let stop_id = agent_id.clone();
-                actions = actions.child(
+                trailing_actions = trailing_actions.child(
                     Button::new(
                         SharedString::from(format!("deck-stop-btn-{agent_id}")),
                         "Stop",
@@ -1468,70 +1653,58 @@ impl Workspace {
                     .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Compact)
                     .tooltip("Stop subagent (asks to confirm)")
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.request_or_confirm_stop(tab_id, &stop_id, window, cx);
+                        this.request_or_confirm_stop(tab_id, &stop_id, cx);
                     })),
                 );
             }
-        } else {
-            let merge_id = agent_id.clone();
-            let discard_id = agent_id.clone();
-            actions = actions
-                .child(
-                    Button::new(
-                        SharedString::from(format!("deck-merge-btn-{agent_id}")),
-                        "Merge",
-                    )
-                    .icon(IconName::Check)
-                    .variant(ButtonVariant::Primary)
-                    .size(ButtonSize::Compact)
-                    .tooltip("Merge finished agent results into parent")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.send_deck_agent_action(
-                            tab_id,
-                            &merge_id,
-                            HarnessAgentAction::Merge,
-                            window,
-                            cx,
-                        );
-                    })),
-                )
-                .child(
-                    Button::new(
-                        SharedString::from(format!("deck-discard-btn-{agent_id}")),
-                        "Discard",
-                    )
-                    .icon(IconName::Close)
-                    .variant(ButtonVariant::Danger)
-                    .size(ButtonSize::Compact)
-                    .tooltip("Discard finished agent")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.send_deck_agent_action(
-                            tab_id,
-                            &discard_id,
-                            HarnessAgentAction::Discard,
-                            window,
-                            cx,
-                        );
-                    })),
-                );
         }
+
+        let actions = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .pt(px(2.0))
+            .child(primary_actions)
+            .child(trailing_actions);
+
+        let body = div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_w_0()
+            .gap(px(5.0))
+            .child(top_row)
+            .child(badges_row)
+            .when_some(detail, |el, text| {
+                el.child(
+                    div()
+                        .truncate()
+                        .text_size(Theme::TEXT_XS)
+                        .text_color(if needs_you {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(text),
+                )
+            })
+            .child(actions);
 
         let click_id = agent_id.clone();
         div()
             .id(SharedString::from(format!("deck-card-{agent_id}")))
             .flex()
-            .flex_col()
-            .gap(px(4.0))
+            .items_stretch()
+            .gap(px(8.0))
             .p(px(8.0))
             .rounded(Theme::RADIUS_MD)
             .border_1()
             .border_color(if highlighted {
                 theme.accent
-            } else if card.state() == HarnessAgentState::NeedsYou {
+            } else if needs_you {
                 theme.warning.alpha(0.65)
             } else if pinned {
                 theme.border_subtle
@@ -1541,7 +1714,7 @@ impl Workspace {
             .bg(if highlighted {
                 theme.selection
             } else if pinned {
-                theme.surface.opacity(0.65)
+                theme.surface.opacity(0.75)
             } else {
                 theme.raised
             })
@@ -1557,9 +1730,8 @@ impl Workspace {
                 cx.stop_propagation();
                 this.peek_deck_agent(tab_id, &click_id, window, cx);
             }))
-            .child(top_row)
-            .child(task_row)
-            .child(actions)
+            .child(div().w(px(3.0)).flex_none().rounded_full().bg(color))
+            .child(body)
             .into_any_element()
     }
 
@@ -1585,15 +1757,17 @@ impl Workspace {
 
         let theme = Theme::of(cx);
         let width = f32::from(window.viewport_size().width);
+        let pop_width = (width - 16.0).clamp(240.0, POP_WIDTH);
         let tab_left = bar::INSET + self.tab_offset(tab_index);
-        let left = tab_left.clamp(8.0, (width - POP_WIDTH - 8.0).max(8.0));
+        let left = tab_left.clamp(8.0, (width - pop_width - 8.0).max(8.0));
 
         let tab_id = *tab_id;
         let peek_id = card.agent.id.clone();
         let pin_id = card.agent.id.clone();
-        let name = card.display_name();
-        let task = card.task_summary().to_owned();
+        let headline = card.headline();
+        let detail = card.detail();
         let cost = format_usd(card.agent.cost);
+        let has_cost = card.agent.cost > 0.0;
 
         let pop = div()
             .id("deck-needs-you-pop")
@@ -1601,7 +1775,7 @@ impl Workspace {
             .flex_col()
             .gap(px(6.0))
             .p(px(10.0))
-            .w(px(POP_WIDTH))
+            .w(px(pop_width))
             .rounded(Theme::RADIUS_LG)
             .border_1()
             .border_color(theme.warning)
@@ -1617,34 +1791,50 @@ impl Workspace {
                     .child(
                         div()
                             .flex()
+                            .flex_1()
                             .items_center()
                             .gap(px(6.0))
                             .min_w_0()
-                            .child(div().size(px(8.0)).rounded_full().bg(theme.warning))
+                            .child(div().size(px(8.0)).flex_none().rounded_full().bg(theme.warning))
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(Theme::TEXT_SM)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.warning)
-                                    .child(format!("Needs you · {name}")),
+                                    .text_color(theme.text)
+                                    .child(headline),
                             ),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_size(Theme::TEXT_XS)
-                            .text_color(theme.meta)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if has_cost {
+                                theme.meta
+                            } else {
+                                theme.text_subtle
+                            })
                             .child(cost),
                     ),
             )
             .child(
                 div()
-                    .truncate()
-                    .text_size(Theme::TEXT_XS)
-                    .text_color(theme.text_muted)
-                    .child(task),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(render_status_badge(card.state(), &theme))
+                    .child(render_type_badge(card.is_coding(), false, &theme)),
             )
+            .when_some(detail, |el, text| {
+                el.child(
+                    div()
+                        .truncate()
+                        .text_size(Theme::TEXT_XS)
+                        .text_color(theme.text_muted)
+                        .child(text),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1740,28 +1930,34 @@ impl Workspace {
         let color = state_color(card.state(), &theme);
         let tab_id = peek.tab_id;
         let agent_id = peek.agent_id.clone();
-        let name = card.display_name();
-        let task = card.task_summary().to_owned();
+        let headline = card.headline();
+        let detail = card.detail();
         let cost = format_usd(card.agent.cost);
+        let has_cost = card.agent.cost > 0.0;
         let status_label = card.state().label();
+        let kind_label = card.kind_label();
         let confirming_stop = self
             .deck
             .confirm_stop
             .as_ref()
             .is_some_and(|(t, id)| *t == tab_id && id == &agent_id);
 
-        let viewport_h = f32::from(window.viewport_size().height);
-        let body_h = (viewport_h - Theme::TITLE_BAR_HEIGHT.as_f32()).max(220.0);
-        let sheet_h = (body_h * PEEK_HEIGHT_SHARE).clamp(220.0, 480.0);
+        let viewport = window.viewport_size();
+        let viewport_w = f32::from(viewport.width);
+        let viewport_h = f32::from(viewport.height);
+        let body_h = (viewport_h - Theme::TITLE_BAR_HEIGHT.as_f32()).max(160.0);
+        let sheet_h = (body_h * PEEK_HEIGHT_SHARE).clamp(160.0, 480.0).min(body_h);
+        let compact_header = viewport_w < 520.0;
+        let icon_only_type = viewport_w < 460.0;
 
         let drag_payload = DraggedAgent {
             tab_id: tab_id.0,
             agent_id: agent_id.clone(),
-            title: SharedString::from(name.clone()),
-            detail: SharedString::from(format!("{status_label} · {cost}")),
+            title: SharedString::from(headline.clone()),
+            detail: SharedString::from(format!("{status_label} · {kind_label} · {cost}")),
         };
-        let drag_title = name.clone();
-        let drag_detail = format!("{status_label} · {cost}");
+        let drag_title = headline.clone();
+        let drag_detail = format!("{status_label} · {kind_label} · {cost}");
 
         let pin_split_id = agent_id.clone();
         let pin_tab_id = agent_id.clone();
@@ -1772,27 +1968,30 @@ impl Workspace {
             .items_center()
             .gap(px(4.0))
             .child(
-                Button::new("peek-pin-split", "Pin split")
-                    .icon(IconName::Columns2)
-                    .variant(ButtonVariant::Secondary)
-                    .size(ButtonSize::Compact)
-                    .tooltip("Pin as a split pane (or drag this bar onto a pane)")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(target) =
-                            this.tab_index(tab_id).map(|i| this.tabs[i].tree.focused())
-                        {
-                            this.pin_agent_to_split(
-                                tab_id,
-                                &pin_split_id,
-                                tab_id,
-                                target,
-                                DropEdge::Right,
-                                window,
-                                cx,
-                            );
-                        }
-                    })),
+                Button::new(
+                    "peek-pin-split",
+                    if compact_header { "Pin" } else { "Pin split" },
+                )
+                .icon(IconName::Columns2)
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Compact)
+                .tooltip("Pin as a split pane (or drag this bar onto a pane)")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(target) =
+                        this.tab_index(tab_id).map(|i| this.tabs[i].tree.focused())
+                    {
+                        this.pin_agent_to_split(
+                            tab_id,
+                            &pin_split_id,
+                            tab_id,
+                            target,
+                            DropEdge::Right,
+                            window,
+                            cx,
+                        );
+                    }
+                })),
             )
             .child(
                 Button::new("peek-pin-tab", "")
@@ -1815,13 +2014,12 @@ impl Workspace {
                             .icon(IconName::Stop)
                             .variant(ButtonVariant::Danger)
                             .size(ButtonSize::Compact)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.send_deck_agent_action(
                                     tab_id,
                                     &stop_id,
                                     HarnessAgentAction::Stop,
-                                    window,
                                     cx,
                                 );
                             })),
@@ -1844,48 +2042,12 @@ impl Workspace {
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Compact)
                         .tooltip("Stop subagent")
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.request_or_confirm_stop(tab_id, &stop_id, window, cx);
+                            this.request_or_confirm_stop(tab_id, &stop_id, cx);
                         })),
                 );
             }
-        } else {
-            let merge_id = agent_id.clone();
-            let discard_id = agent_id.clone();
-            header_actions = header_actions
-                .child(
-                    Button::new("peek-merge", "Merge")
-                        .icon(IconName::Check)
-                        .variant(ButtonVariant::Primary)
-                        .size(ButtonSize::Compact)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.send_deck_agent_action(
-                                tab_id,
-                                &merge_id,
-                                HarnessAgentAction::Merge,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    Button::new("peek-discard", "Discard")
-                        .icon(IconName::Close)
-                        .variant(ButtonVariant::Danger)
-                        .size(ButtonSize::Compact)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.send_deck_agent_action(
-                                tab_id,
-                                &discard_id,
-                                HarnessAgentAction::Discard,
-                                window,
-                                cx,
-                            );
-                        })),
-                );
         }
 
         header_actions = header_actions.child(
@@ -1921,43 +2083,45 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .min_w_0()
-                    .child(div().size(px(8.0)).rounded_full().bg(color))
+                    .child(div().size(px(8.0)).flex_none().rounded_full().bg(color))
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .text_size(Theme::TEXT_SM)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text)
-                            .child(name),
+                            .child(headline),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(Theme::RADIUS_SM)
-                            .bg(color.alpha(0.16))
-                            .text_size(Theme::TEXT_XS)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color)
-                            .child(status_label),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(Theme::TEXT_XS)
-                            .text_color(theme.text_muted)
-                            .child(task),
-                    )
+                    .child(render_status_badge(card.state(), &theme))
+                    .child(render_type_badge(card.is_coding(), icon_only_type, &theme))
+                    .when(!compact_header, |row| {
+                        row.when_some(detail, |row, text| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(Theme::TEXT_XS)
+                                    .text_color(theme.text_muted)
+                                    .child(text),
+                            )
+                        })
+                    })
                     .child(
                         div()
                             .flex_none()
                             .text_size(Theme::TEXT_XS)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.meta)
+                            .text_color(if has_cost {
+                                theme.meta
+                            } else {
+                                theme.text_subtle
+                            })
                             .child(cost),
                     ),
             )

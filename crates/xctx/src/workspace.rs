@@ -1641,7 +1641,7 @@ impl Workspace {
             PaletteCommand::new(
                 ToggleDonePile,
                 "Toggle Deck done pile",
-                &["agent", "subagent", "deck", "merge", "discard"],
+                &["agent", "subagent", "deck", "finished", "done"],
             ),
             PaletteCommand::new(
                 PinDeckCard,

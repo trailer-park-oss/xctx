@@ -3767,8 +3767,8 @@ impl TerminalView {
         &self.harness_agents
     }
 
-    /// Sends a subagent control action (`stop`, `merge`, `discard`) as a bracketed paste
-    /// (`__xctx_agent__:{"action":"...","id":"UUID"}`) to this owner harness terminal.
+    /// Sends a subagent control action (`stop`) as a bracketed paste
+    /// (`__xctx_agent__:{"action":"stop","id":"UUID"}`) to this owner harness terminal.
     ///
     /// Returns `false` if `id` is not a valid canonical UUID or writing to the PTY fails.
     pub fn send_agent_action(&self, action: xctx_term::HarnessAgentAction, id: &str) -> bool {

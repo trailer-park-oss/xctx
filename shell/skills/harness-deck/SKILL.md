@@ -23,8 +23,8 @@ Hover the tab and choose Peek or Pin. In another terminal, `harness attach <id>`
 
 ## Review before applying
 
-For research, Merge inserts the report into the draft. For coding, Merge or `/agents diff <name>` shows the numbered diff. Neither action applies files.
+Manage the agents you launched. Use `agents` with `action=wait` and `id` when ready to collect a result, or `action=report` if already done. Relay questions and summarize research. For requested implementation, use `action=review`, inspect the numbered patch, then `action=apply` with the returned `review` key and `files` set to `all` or `1,3`. Verify the applied files in the parent and call `action=finish` to release the card. Pending work prevents automatic retirement.
 
-The user chooses files and enters `/agents apply <name> <review-code> 1,3` or substitutes `all` for the numbers. Use the code printed under that diff. Never invent a code or bypass the review. A stale review requires a new diff. A conflict rejects the batch; review the parent changes before retrying. Check the applied files and run the relevant tests in the parent.
+Leave background-only, status and review-only requests untouched. For manual control, `/agents diff <name>` shows a review code for `/agents apply <name> <review-code> 1,3`. A stale review needs a new diff. Conflicts reject the batch; keep pending edits for resolution.
 
 `/agents stop <name>` stops the process but preserves work for review. `/agents discard <name>` deletes the checkout and unapplied edits. Ask before discarding. If the parent exited with pending work, `ovnfs ls` lists retained checkouts.

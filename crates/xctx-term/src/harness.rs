@@ -234,6 +234,9 @@ pub struct HarnessAgent {
     /// Accumulated cost in USD; clamped to finite `>= 0.0` on parse.
     #[serde(default)]
     pub cost: f64,
+    /// Whether this subagent is a coding agent (isolated checkout) vs read-only research.
+    #[serde(default)]
+    pub coding: bool,
 }
 
 // `cost` is finite and non-negative after parsing (JSON has no NaN), so equality is total.
@@ -243,8 +246,6 @@ impl Eq for HarnessAgent {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HarnessAgentAction {
     Stop,
-    Merge,
-    Discard,
 }
 
 impl HarnessAgentAction {
@@ -252,8 +253,6 @@ impl HarnessAgentAction {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Stop => "stop",
-            Self::Merge => "merge",
-            Self::Discard => "discard",
         }
     }
 }
@@ -644,10 +643,10 @@ mod tests {
     #[test]
     fn parses_agents_snapshots_and_filters_invalid_uuids() {
         let json = r#"[
-            {"id": "11111111-2222-3333-4444-555555555555", "name": "auth", "task": "Add JWT rotation", "state": "running", "cost": 0.042},
-            {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "name": "db", "task": "Run migration", "state": "needs-you", "cost": 0.125},
+            {"id": "11111111-2222-3333-4444-555555555555", "name": "auth", "task": "Add JWT rotation", "state": "running", "cost": 0.042, "coding": true},
+            {"id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "name": "db", "task": "Run migration", "state": "needs-you", "cost": 0.125, "coding": false},
             {"id": "01234567-89ab-cdef-0123-456789ABCDEF", "name": "tests", "task": "Unit tests", "state": "done", "cost": 0.01},
-            {"id": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb", "name": "lint", "task": "Clippy pass", "state": "failed", "cost": -1.5},
+            {"id": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb", "name": "lint", "task": "Clippy pass", "state": "failed", "cost": -1.5, "coding": true},
             {"id": "99999999-8888-7777-6666-555555555555", "name": "docs", "task": "Update readme", "state": "stopped"},
             {"id": "not-a-uuid; rm -rf /", "name": "evil", "task": "Inject", "state": "running", "cost": 0.0}
         ]"#;
@@ -660,12 +659,17 @@ mod tests {
         assert_eq!(agents[0].task, "Add JWT rotation");
         assert_eq!(agents[0].state, HarnessAgentState::Running);
         assert_eq!(agents[0].cost, 0.042);
+        assert!(agents[0].coding);
         assert_eq!(agents[1].state, HarnessAgentState::NeedsYou);
+        assert!(!agents[1].coding);
         assert_eq!(agents[2].state, HarnessAgentState::Done);
+        assert!(!agents[2].coding, "omitted coding defaults to false");
         assert_eq!(agents[3].state, HarnessAgentState::Failed);
         assert_eq!(agents[3].cost, 0.0, "negative cost is clamped to 0.0");
+        assert!(agents[3].coding);
         assert_eq!(agents[4].state, HarnessAgentState::Stopped);
         assert_eq!(agents[4].cost, 0.0);
+        assert!(!agents[4].coding);
 
         assert_eq!(
             HarnessUiEvent::parse(&agents_payload("[]")),
@@ -707,24 +711,6 @@ mod tests {
             Some(
                 format!(
                     "\x1b[200~__xctx_agent__:{{\"action\":\"stop\",\"id\":\"{uuid}\"}}\x1b[201~"
-                )
-                .into_bytes()
-            )
-        );
-        assert_eq!(
-            encode_agent_action_paste(HarnessAgentAction::Merge, uuid),
-            Some(
-                format!(
-                    "\x1b[200~__xctx_agent__:{{\"action\":\"merge\",\"id\":\"{uuid}\"}}\x1b[201~"
-                )
-                .into_bytes()
-            )
-        );
-        assert_eq!(
-            encode_agent_action_paste(HarnessAgentAction::Discard, uuid),
-            Some(
-                format!(
-                    "\x1b[200~__xctx_agent__:{{\"action\":\"discard\",\"id\":\"{uuid}\"}}\x1b[201~"
                 )
                 .into_bytes()
             )
