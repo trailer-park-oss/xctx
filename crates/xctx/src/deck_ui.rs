@@ -510,12 +510,7 @@ impl Workspace {
 
     /// Requests or confirms stopping `(tab_id, agent_id)` (two-step guard so accidental clicks
     /// or `⌫` presses never kill a running agent without confirmation).
-    fn request_or_confirm_stop(
-        &mut self,
-        tab_id: TabId,
-        agent_id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    fn request_or_confirm_stop(&mut self, tab_id: TabId, agent_id: &str, cx: &mut Context<Self>) {
         let key = (tab_id, agent_id.to_owned());
         if self.deck.confirm_stop.as_ref() == Some(&key) {
             self.send_deck_agent_action(tab_id, agent_id, HarnessAgentAction::Stop, cx);
@@ -1528,6 +1523,24 @@ impl Workspace {
             .gap(px(5.0))
             .child(render_status_badge(card.state(), theme))
             .child(render_type_badge(card.is_coding(), false, theme))
+            .when_some(card.agent.diff_stat.clone(), |row, stat| {
+                row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(Theme::RADIUS_SM)
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.meta)
+                        .child(stat),
+                )
+            })
             .when(pinned, |row| {
                 row.child(
                     div()
@@ -1670,6 +1683,12 @@ impl Workspace {
             .child(primary_actions)
             .child(trailing_actions);
 
+        let live_activity = card
+            .agent
+            .activity
+            .clone()
+            .filter(|_| card.state() == HarnessAgentState::Running);
+
         let body = div()
             .flex()
             .flex_1()
@@ -1678,6 +1697,15 @@ impl Workspace {
             .gap(px(5.0))
             .child(top_row)
             .child(badges_row)
+            .when_some(live_activity, |el, text| {
+                el.child(
+                    div()
+                        .truncate()
+                        .text_size(Theme::TEXT_XS)
+                        .text_color(theme.accent)
+                        .child(format!("▸ {text}")),
+                )
+            })
             .when_some(detail, |el, text| {
                 el.child(
                     div()
@@ -1795,7 +1823,13 @@ impl Workspace {
                             .items_center()
                             .gap(px(6.0))
                             .min_w_0()
-                            .child(div().size(px(8.0)).flex_none().rounded_full().bg(theme.warning))
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(theme.warning),
+                            )
                             .child(
                                 div()
                                     .truncate()
@@ -2099,8 +2133,31 @@ impl Workspace {
                     )
                     .child(render_status_badge(card.state(), &theme))
                     .child(render_type_badge(card.is_coding(), icon_only_type, &theme))
+                    .when_some(card.agent.diff_stat.clone(), |row, stat| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(Theme::RADIUS_SM)
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.meta)
+                                .child(stat),
+                        )
+                    })
                     .when(!compact_header, |row| {
-                        row.when_some(detail, |row, text| {
+                        let subtitle = card
+                            .agent
+                            .activity
+                            .clone()
+                            .filter(|_| card.state() == HarnessAgentState::Running)
+                            .map(|a| format!("▸ {a}"))
+                            .or(detail);
+                        row.when_some(subtitle, |row, text| {
                             row.child(
                                 div()
                                     .flex_1()

@@ -344,8 +344,7 @@ fn slug_duplicates_task(name: &str, task: &str) -> bool {
     if task_norm == name_norm {
         return true;
     }
-    let is_multi_word_slug =
-        name.contains('-') || name.contains('_') || name_norm.contains(' ');
+    let is_multi_word_slug = name.contains('-') || name.contains('_') || name_norm.contains(' ');
     is_multi_word_slug
         && task_norm.starts_with(&name_norm)
         && task_norm.as_bytes().get(name_norm.len()) == Some(&b' ')
@@ -410,6 +409,8 @@ mod tests {
             state,
             cost,
             coding: false,
+            activity: None,
+            diff_stat: None,
         }
     }
 
@@ -555,6 +556,8 @@ mod tests {
                 state: HarnessAgentState::Running,
                 cost: 0.04,
                 coding,
+                activity: None,
+                diff_stat: None,
             },
             pinned_pane: None,
         };
@@ -581,11 +584,18 @@ mod tests {
         // Distinct short name + task keeps both.
         let distinct = make("auth", "Add JWT refresh rotation", false);
         assert_eq!(distinct.headline(), "auth");
-        assert_eq!(distinct.detail().as_deref(), Some("Add JWT refresh rotation"));
+        assert_eq!(
+            distinct.detail().as_deref(),
+            Some("Add JWT refresh rotation")
+        );
         assert_eq!(distinct.kind_label(), "Research");
 
         // Slug + unrelated needs-you question keeps both so the question is visible.
-        let question = make("add-input-validation-to", "Which schema should I use?", true);
+        let question = make(
+            "add-input-validation-to",
+            "Which schema should I use?",
+            true,
+        );
         assert_eq!(question.headline(), "add-input-validation-to");
         assert_eq!(
             question.detail().as_deref(),

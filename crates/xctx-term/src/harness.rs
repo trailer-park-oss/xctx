@@ -237,6 +237,12 @@ pub struct HarnessAgent {
     /// Whether this subagent is a coding agent (isolated checkout) vs read-only research.
     #[serde(default)]
     pub coding: bool,
+    /// Current live activity label (e.g. `"Bash  cargo test"`), present while running.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// Compact diff summary for coding agents (e.g. `"+12 -3 · 2 files"`).
+    #[serde(default)]
+    pub diff_stat: Option<String>,
 }
 
 // `cost` is finite and non-negative after parsing (JSON has no NaN), so equality is total.
